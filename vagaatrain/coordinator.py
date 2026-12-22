@@ -117,18 +117,21 @@ class Coordinator:
         with self.lock:
             self.phase, self.sealed = phase, sealed
 
-    def strike(self, node: str):
-        """Call with the lock held."""
-        self.strikes[node] += 1
-        if self.strikes[node] >= self.cfg.strikes:
-            self.banned.add(node)
+    def fail(self, u: dict, state: str, strike: bool):
+        """The only way a unit fails, so that no kind of failure escapes the limits.
 
-    def expire(self, u: dict):
-        """Take a unit back from a node that failed to deliver. Call with the lock held."""
-        u["state"] = "expired"
-        u["missed"].add(u["node"])
-        if not self.credits[u["node"]]:
-            self.ip_misses[u["ip"]] += 1
+        state is "expired" if another node may retry the unit, or "rejected" if not.
+        A strike is for work an honest node would never send. Call with the lock held.
+        """
+        node = u["node"]
+        u["state"] = state
+        u["missed"].add(node)
+        if not self.credits[node]:
+            self.ip_misses[u["ip"]] += 1  # a new identity does not reset this
+        if strike:
+            self.strikes[node] += 1
+            if self.strikes[node] >= self.cfg.strikes:
+                self.banned.add(node)
 
     # ---- called from HTTP threads -------------------------------------------
     def new_unit(self) -> dict:
@@ -149,8 +152,8 @@ class Coordinator:
             units = list(self.units.values())
             for u in units:
                 if u["state"] == "leased" and u["deadline"] < now:
-                    self.expire(u)
-            if sum(node in u["missed"] for u in units) >= MAX_TIMEOUTS:
+                    self.fail(u, "expired", strike=False)
+            if sum(node in u["missed"] and u["state"] != "rejected" for u in units) >= MAX_TIMEOUTS:
                 return None
             for u in units:
                 if u["state"] == "leased" and u["node"] == node:
@@ -193,8 +196,7 @@ class Coordinator:
                 for c in completions
             )
             if not valid:  # our own nodes never send this, so it counts like a failed check
-                self.strike(node)
-                self.expire(u)
+                self.fail(u, "expired", strike=True)
                 return "malformed"
             u["state"] = "submitted"
         self.inbox.put((data["unit"], completions))
@@ -238,7 +240,7 @@ class Coordinator:
         c, u = self.cfg, self.units[uid]
         if u["node"] in self.banned:
             with self.lock:
-                u["state"] = "rejected"
+                self.fail(u, "rejected", strike=False)
             return []
         work = unit_seeds(self.state["run"], self.state["round"], u["unit"])
         prompts = [self.engine.encode(t.prompt) for t, _ in work]
@@ -250,11 +252,11 @@ class Coordinator:
         # Honest hardware differences hit a few samples. Many low samples means other weights.
         ok = mean >= c.unit_floor and low <= len(rates) * 0.1
         with self.lock:
-            u["state"] = "accepted" if ok else "rejected"
             if ok:
+                u["state"] = "accepted"
                 self.credits[node] += sum(map(len, completions))
             else:
-                self.strike(node)
+                self.fail(u, "rejected", strike=True)
         self.log("unit", unit=uid, node=node[:8], ok=ok, match=round(mean, 3), low=low, banned=node in self.banned)
         if not ok:
             return []

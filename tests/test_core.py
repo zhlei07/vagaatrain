@@ -363,3 +363,23 @@ def test_new_identities_do_not_reset_the_address_limit(coordinator):
             assert coordinator.submit(f"sybil{i}", {"round": 0, "unit": unit["id"], "completions": []}) == "malformed"
     assert leases == 4
     assert coordinator.lease("newcomer", 0, "elsewhere")
+
+
+def test_failed_checks_count_against_the_address_too(coordinator):
+    class Engine(FakeEngine):
+        def encode(self, prompt):
+            return [1]
+
+        def check(self, prompts, *_):
+            return [(30, 30, 40) for _ in prompts]
+
+    coordinator.engine, coordinator.cfg.units = Engine(), 100
+    checked = 0
+    for i in range(20):  # well-formed work that the model did not write
+        unit = coordinator.lease(f"sybil{i}", 0, "bad")
+        if unit:
+            assert coordinator.submit(f"sybil{i}", {"round": 0, "unit": unit["id"], "completions": [[99], [99]]}) == "queued"
+            assert coordinator.judge(*coordinator.inbox.get()) == []
+            checked += 1
+    assert checked == 4
+    assert coordinator.lease("newcomer", 0, "elsewhere")
