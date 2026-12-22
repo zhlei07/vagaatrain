@@ -81,6 +81,7 @@ class Coordinator:
         self.peers: dict[str, tuple[str, float]] = {}
         self.strikes, self.credits, self.banned = Counter(), Counter(), set()
         self.units: dict[int, dict] = {}
+        self.ip_misses = Counter()  # failures this round by nodes without credit, by address
         self.sealed: dict = {}
         self.phase = "starting"
         self.next_unit = 0
@@ -122,6 +123,13 @@ class Coordinator:
         if self.strikes[node] >= self.cfg.strikes:
             self.banned.add(node)
 
+    def expire(self, u: dict):
+        """Take a unit back from a node that failed to deliver. Call with the lock held."""
+        u["state"] = "expired"
+        u["missed"].add(u["node"])
+        if not self.credits[u["node"]]:
+            self.ip_misses[u["ip"]] += 1
+
     # ---- called from HTTP threads -------------------------------------------
     def new_unit(self) -> dict:
         families = list(tasks.TRAIN_FAMILIES)
@@ -141,10 +149,7 @@ class Coordinator:
             units = list(self.units.values())
             for u in units:
                 if u["state"] == "leased" and u["deadline"] < now:
-                    u["state"] = "expired"
-                    u["missed"].add(u["node"])
-                    if not self.credits[u["node"]]:
-                        u["missed_ips"].add(u["ip"])
+                    self.expire(u)
             if sum(node in u["missed"] for u in units) >= MAX_TIMEOUTS:
                 return None
             for u in units:
@@ -154,8 +159,7 @@ class Coordinator:
             if sum(u["state"] == "submitted" and u["node"] == node for u in units) >= (3 if proven else 1):
                 return None
             open_here = sum(u["state"] in ("leased", "submitted") and u["ip"] == ip and not self.credits[u["node"]] for u in units)
-            missed_here = sum(ip in u["missed_ips"] for u in units)
-            if not proven and (open_here >= UNPROVEN_PER_IP or missed_here >= 2 * MAX_TIMEOUTS):
+            if not proven and (open_here >= UNPROVEN_PER_IP or self.ip_misses[ip] >= 2 * MAX_TIMEOUTS):
                 return None
             u = next((u for u in units if u["state"] == "expired" and node not in u["missed"]), None)
             if u is None:
@@ -169,7 +173,7 @@ class Coordinator:
                 if busy >= self.cfg.units * 1.25 + 1:
                     return None
                 unit = self.new_unit()
-                u = self.units[unit["id"]] = {"unit": unit, "missed": set(), "missed_ips": set()}
+                u = self.units[unit["id"]] = {"unit": unit, "missed": set()}
             u |= {"state": "leased", "node": node, "ip": ip, "deadline": now + self.cfg.lease_seconds}
             return u["unit"]
 
@@ -190,8 +194,7 @@ class Coordinator:
             )
             if not valid:  # our own nodes never send this, so it counts like a failed check
                 self.strike(node)
-                u["state"] = "expired"
-                u["missed"].add(node)
+                self.expire(u)
                 return "malformed"
             u["state"] = "submitted"
         self.inbox.put((data["unit"], completions))
@@ -311,7 +314,7 @@ class Coordinator:
 
     def play_round(self):
         c, s = self.cfg, self.state
-        self.units, self.inbox = {}, queue.Queue(maxsize=256)
+        self.units, self.inbox, self.ip_misses = {}, queue.Queue(maxsize=256), Counter()
         champion = self.store.assemble(s["adapter"])
         self.engine.load_adapter(champion)
         self.publish("sampling")

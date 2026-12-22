@@ -351,3 +351,15 @@ def test_malformed_work_leads_to_a_ban(coordinator, tmp_path):
         with pytest.raises(urllib.error.HTTPError):
             post(coordinator, a, "/submit", {"round": 0, "unit": unit["id"], "completions": []})
     assert a.id in coordinator.banned
+
+
+def test_new_identities_do_not_reset_the_address_limit(coordinator):
+    coordinator.cfg.units = 100
+    leases = 0
+    for i in range(20):  # each identity sends one malformed unit and is thrown away
+        unit = coordinator.lease(f"sybil{i}", 0, "bad")
+        if unit:
+            leases += 1
+            assert coordinator.submit(f"sybil{i}", {"round": 0, "unit": unit["id"], "completions": []}) == "malformed"
+    assert leases == 4
+    assert coordinator.lease("newcomer", 0, "elsewhere")
