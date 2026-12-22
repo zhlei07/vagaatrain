@@ -442,7 +442,8 @@ class Node:
         """
         self.heads = {p: h for p, h in list(self.heads.items()) if self.fits(h["model"])}
         heads = random.sample(list(self.heads.items()), len(self.heads))
-        names = list({h["model"]["sha256"] for _, h in heads} - self.rejected - {self.champion})
+        used = {x["model"] for x in self.state["lineage"]}  # peers that lag behind offer what we already left
+        names = list({h["model"]["sha256"] for _, h in heads} - self.rejected - used - {self.champion})
         random.shuffle(names)
         for name in names[:3]:
             for peer, head in [(p, h) for p, h in heads if h["model"]["sha256"] == name][:3]:
@@ -459,8 +460,9 @@ class Node:
         n = self.network
         self.state["tries"] += 1
         tries = self.state["tries"]
-        for _ in range(2):
-            exam = rules.Exam(secrets.token_hex(16), n.per_level)
+        # A short exam first: most offers are no better, and finding out should be cheap.
+        for size in (max(1, n.per_level // 5), n.per_level, n.per_level):
+            exam = rules.Exam(secrets.token_hex(16), size)
             try:
                 self.load(head["model"])
             except ValueError:
@@ -469,6 +471,8 @@ class Node:
             self.load(self.state["champion"])
             old = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
             winner, report = rules.decide(n, old, {name: new}, n.alpha / min(tries * (tries + 1), 200))
+            if size < n.per_level and sum(new["gate"]) > sum(old["gate"]):
+                continue
             if not winner:
                 break
         if winner:
@@ -482,7 +486,7 @@ class Node:
         self.number, self.random = number, seed
         self.book.open(number, seed)
         self.samples, self.judged, self.refused, self.empty, self.early = [], set(), set(), set(), set()
-        self.trained = self.sat = self.chosen = False
+        self.trained = self.sat = self.chosen = self.looked = False
         self.mine, self.sheets, self.questions, self.failed_strangers = None, None, None, 0
         keep = {c for m in [self.state["champion"], *(x["data"] for x in self.state["lineage"][-50:])] if m for c in m["chunks"]}
         self.store.prune(keep)
@@ -500,7 +504,8 @@ class Node:
             if seed is None:
                 return False
             self.open_round(number, seed)
-            self.catch_up()
+            if self.state["champion"] is None:
+                self.catch_up()  # a new node should not begin with the original model if it can avoid it
             return True
         if now < n.sampling_ends(number):
             if self.train and (r := self.next_unit()):
@@ -519,6 +524,11 @@ class Node:
             return True
         if not self.chosen and now >= n.answers_due(number) + 1:
             self.choose()
+            return True
+        # Everything else is done. Never do this while there is sampling or training to do.
+        if self.chosen and not self.looked and n.begins(number + 1) - now > n.exam_seconds / 4:
+            self.looked = True
+            self.catch_up()
             return True
         return False
 

@@ -365,8 +365,10 @@ def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_pat
 
 
 def test_a_lucky_offer_has_to_pass_twice(alone, monkeypatch):
-    results = iter([("x", {}), (None, {})])
+    results = iter([(None, {}), ("x", {}), (None, {})])  # the short exam, then one of two real ones
     monkeypatch.setattr(rules, "decide", lambda n, old, new, alpha: ((r := next(results))[0], {k: {} for k in new}))
+    grades = iter([True, False] * 9)  # new, old
+    monkeypatch.setattr(rules.Exam, "grade", lambda self, *_: {"gate": [next(grades)], "transfer": [True]})
     alone.heads = {"p": model(alone.store, 30, "lucky")}
     alone.catch_up()
     assert alone.champion == node.BASE and next(results, None) is None
@@ -384,3 +386,11 @@ def test_early_answers_are_checked_once(alone, monkeypatch, tmp_path):
     for _ in range(3):
         alone.sync("p")
     assert asked.count("records") == 1
+
+
+def test_models_we_left_behind_are_not_tested_again(alone, monkeypatch):
+    old = model(alone.store, 50)
+    alone.state["lineage"].append({"round": 0, "model": old["model"]["sha256"], "data": None})
+    monkeypatch.setattr(alone, "test_head", lambda *_: pytest.fail("wasted work"))
+    alone.heads = {"p": old}
+    alone.catch_up()

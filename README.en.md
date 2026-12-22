@@ -37,7 +37,19 @@ Qwen2.5-0.5B, small samples, counting only tokens the model was unsure of:
 
 A unit below 0.9 is rejected, and after two rejections a node is ignored.
 
-First experiment: Qwen2.5-Coder-0.5B, one Mac, five rounds, about 35 minutes. It used the older version with a coordinator and the same training method.
+Both experiments used Qwen2.5-Coder-0.5B on one Mac and took about 35 minutes.
+
+**Experiment 2, the network without a server.** One trainer, one honest node, one node publishing planted text and one forging exam answers; three rounds.
+
+| Exam | Before | After | p |
+|---|---|---|---|
+| HumanEval (164) | 53.0% | **58.5%** | 0.039 |
+| Trained families, fixed exam (280) | 41.1% | **59.6%** | <0.001 |
+| Families never trained on (210) | 35.2% | **42.9%** | 0.005 |
+
+Two rounds released a model, and both honest nodes chose the same one independently each time. All forgeries were caught. The third round collected no samples because of a scheduling flaw, since fixed.
+
+**Experiment 1, the older version with a coordinator**, same training method, five rounds.
 
 | Exam | Before | After | p |
 |---|---|---|---|
@@ -45,7 +57,7 @@ First experiment: Qwen2.5-Coder-0.5B, one Mac, five rounds, about 35 minutes. It
 | Trained families, fixed exam (280) | 41.1% | **68.6%** | <0.001 |
 | Families never trained on (210) | 35.2% | 35.7% | 0.5 |
 
-**This is one run with a small model.** Coding improved; record handling and arithmetic reasoning, which were not trained, did not. Two earlier runs with an older question bank and another model produced nothing worth releasing.
+**Both runs improved, but they are small.** HumanEval rose in both. Families that were never trained on improved only in experiment 2, so that remains open. Two earlier runs with an older question bank and another model produced nothing worth releasing.
 
 ## The results belong to everyone
 
