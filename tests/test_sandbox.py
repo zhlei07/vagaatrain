@@ -72,3 +72,14 @@ def test_reference_solutions_pass_and_wrong_ones_fail(sandbox):
     assert not any(checks)
     chosen, end, code, inputs, want = coding._pipeline(random.Random(5), "text", 3)
     assert sandbox.call(code, "f", [[x] for x in inputs]) == want
+
+
+@pytest.mark.parametrize("output", ["'[' * 60000", "'{}'", "'[1, 2]'", "'[[[]]]'", "'NaN'", "'not json'"])
+def test_odd_output_is_only_a_wrong_answer(sandbox, output):
+    code = f"import sys, os\nsys.stdout.write('\\n@@result@@' + {output})\nsys.stdout.flush()\nos._exit(0)\ndef f(x): return 0"
+    assert sandbox.call(code, "f", [[1]]) is None
+
+
+def test_odd_source_is_only_a_wrong_answer(sandbox):
+    assert sandbox.run("print(1)\0") is None and sandbox.run("print('\ud800')") is None
+    assert sandbox.call("def f(x): return '\0'\0", "f", [[1]]) is None

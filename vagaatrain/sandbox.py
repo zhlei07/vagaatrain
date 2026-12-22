@@ -73,6 +73,11 @@ class Sandbox:
 
     def run(self, program: str, *args: str, fuel: int = FUEL) -> str | None:
         """Standard output of the program, or None if it crashed or hit a limit."""
+        try:
+            if any(b"\0" in text.encode() for text in (program, *args)):
+                return None
+        except UnicodeEncodeError:
+            return None
         w, out, size = self.w, [], 0
 
         def write(data: bytes) -> int:
@@ -111,9 +116,11 @@ class Sandbox:
         """Results of entry(*args) for each args, as canonical JSON text."""
         out = self.run(HARNESS, json.dumps({"code": code, "entry": entry, "inputs": inputs}))
         try:
-            return json.loads(out[out.rindex(MARK) + len(MARK) :])
-        except (AttributeError, ValueError):
-            return None
+            got = json.loads(out[out.rindex(MARK) + len(MARK) :])
+        except (AttributeError, ValueError, RecursionError):
+            return None  # the output is untrusted, so anything odd is simply a wrong answer
+        well_formed = isinstance(got, list) and all(x is None or isinstance(x, str) for x in got)
+        return got if well_formed else None
 
     def map(self, function, items) -> list:
         return list(self.pool.map(function, items))
