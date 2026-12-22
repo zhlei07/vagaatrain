@@ -31,6 +31,13 @@ Qwen2.5-0.5B, small samples, counting only tokens the model was unsure of:
 
 A unit below 0.9 is rejected, and two rejections ban the node. **Whether the model improves significantly is still being tested.** The result will be published here either way.
 
+## The results belong to everyone
+
+- Every node **automatically receives** each published model and keeps it locally, so it also works offline.
+- `vagaatrain chat` talks to it. `vagaatrain export --out DIR` writes a standard PEFT adapter for other tools.
+- **People who contribute nothing can use it too.** Trained weights are released under Apache-2.0, with no paywall and no taking them back. The base model keeps its own license.
+- Contributions are counted in verified tokens. The count is a record, not a coin, and has no monetary value.
+
 ## Promises to volunteers
 
 - By default a node works only after 5 minutes without input, and on mains power (battery detection is macOS only for now). It checks between units, so a unit in progress is finished first.
@@ -46,6 +53,7 @@ uv venv && uv pip install -e '.[dev]'
 .venv/bin/pytest
 .venv/bin/vagaatrain serve                        # prints a join link
 .venv/bin/vagaatrain join '<link>' --idle-after 0  # in another terminal
+.venv/bin/vagaatrain chat                         # talk to the newest model
 scripts/demo.sh runs/demo                         # 2 honest and 3 dishonest nodes
 ```
 

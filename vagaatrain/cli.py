@@ -1,4 +1,4 @@
-"""Command line: `vagaatrain serve`, `vagaatrain join`, `vagaatrain status`."""
+"""Command line: `vagaatrain serve`, `join`, `chat`, `export`, `status`."""
 
 import argparse
 import json
@@ -8,6 +8,13 @@ from pathlib import Path
 
 
 def main():
+    try:
+        run()
+    except OSError as e:  # includes HTTP errors
+        raise SystemExit(f"cannot complete the request: {e}")
+
+
+def run():
     parser = argparse.ArgumentParser(prog="vagaatrain")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -30,6 +37,16 @@ def main():
     j.add_argument("--no-share", action="store_true")
     j.add_argument("--batch", type=int, default=64)
     j.add_argument("--device")
+
+    for name, text in (("chat", "talk to the newest model"), ("export", "save the newest model as a PEFT adapter")):
+        m = sub.add_parser(name, help=text)
+        m.add_argument("link", nargs="?", help="join link; leave out to use the copy this node keeps")
+        m.add_argument("--home", type=Path, default=Path.home() / ".vagaatrain")
+        m.add_argument("--device")
+        if name == "chat":
+            m.add_argument("--prompt", help="ask one question and exit")
+        else:
+            m.add_argument("--out", type=Path, required=True)
 
     t = sub.add_parser("status", help="show a run")
     t.add_argument("link")
@@ -58,6 +75,14 @@ def main():
             Worker(a.link, a.home, None if a.no_share else a.share_host, a.idle_after, a.batch, a.device).run()
         except KeyboardInterrupt:
             pass
+    elif a.command == "chat":
+        from .chat import chat
+
+        chat(a.home, a.link, a.prompt, a.device)
+    elif a.command == "export":
+        from .chat import export
+
+        export(a.home, a.link, a.out, a.device)
     else:
         from .worker import parse_link
 

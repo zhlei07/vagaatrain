@@ -16,7 +16,7 @@ from vagaatrain.blobs import CHUNK, BlobStore, fetch
 from vagaatrain.coordinator import Config, Coordinator, select, serve, sign_test
 from vagaatrain.engine import choose, public_gumbel
 from vagaatrain.identity import Identity, RequestChecker, seal, sign_request, unseal
-from vagaatrain.worker import ChunkHandler, parse_link
+from vagaatrain.worker import ChunkHandler, Worker, parse_link
 
 
 def chunk_server(store):
@@ -125,7 +125,8 @@ def test_hostile_peers_cannot_stall_or_crash_a_download(tmp_path, monkeypatch):
     origin = BlobStore(tmp_path / "origin")
     manifest = origin.add(b"weights")
     head = b"HTTP/1.0 200 OK\r\n"
-    peers = [raw_peer(b"nonsense\r\n\r\n", 0), raw_peer(head + b"X-Slow: " + b"a" * 500, 0.1), raw_peer(head + b"\r\n" + b"a" * 500, 0.1)]
+    monkeypatch.setattr("vagaatrain.blobs.SLOW", 0.2)
+    peers = [raw_peer(b"HTTP/1.0 404 No\r\n\r\n", 0.05), raw_peer(b"nonsense\r\n\r\n", 0), raw_peer(head + b"X-Slow: " + b"a" * 500, 0.1), raw_peer(head + b"\r\n" + b"a" * 500, 0.1)]
     started = time.time()
     mine = BlobStore(tmp_path / "mine")
     assert fetch(mine, manifest, peers, chunk_server(origin))["origin"] == 1
@@ -206,7 +207,7 @@ def test_lease_and_submit_rules(coordinator, tmp_path):
     assert post(coordinator, a, "/lease", {"round": 5})["unit"] is None
     good = {"round": 0, "unit": unit["id"], "completions": [[1, 99], [2, 99]]}
     assert post(coordinator, b, "/submit", good)["result"] == "not your unit"
-    for bad in ([[1]], [[1], []], [[1], [100]], [[1], [99, 1]], [[1], [-1]], [[1], [True]], [[1], ["x"]], "no", [[1], [1] * 999]):
+    for bad in ([[1]], [[1], []], [[1], [100]], [[1], [99, 1]], [[99], [1]], [[1], [-1]], [[1], [True]], [[1], ["x"]], "no", [[1], [1] * 999]):
         with pytest.raises(urllib.error.HTTPError) as e:
             post(coordinator, a, "/submit", good | {"completions": bad})
         assert e.value.code == 400
@@ -217,7 +218,7 @@ def test_lease_and_submit_rules(coordinator, tmp_path):
 def test_unproven_node_cannot_flood_the_verifier(coordinator, tmp_path):
     a = Identity(tmp_path / "a")
     unit = post(coordinator, a, "/lease", {"round": 0})["unit"]
-    post(coordinator, a, "/submit", {"round": 0, "unit": unit["id"], "completions": [[1], [1]]})
+    post(coordinator, a, "/submit", {"round": 0, "unit": unit["id"], "completions": [[99], [99]]})
     assert post(coordinator, a, "/lease", {"round": 0})["unit"] is None
     coordinator.credits[a.id] = 1
     assert post(coordinator, a, "/lease", {"round": 0})["unit"]
@@ -240,9 +241,33 @@ def test_expired_lease_goes_to_another_node(coordinator, tmp_path):
 
 
 def test_one_address_cannot_hold_every_unit(coordinator, tmp_path):
-    coordinator.cfg.units = 100
-    got = [post(coordinator, Identity(tmp_path / str(i)), "/lease", {"round": 0})["unit"] for i in range(10)]
-    assert sum(u is not None for u in got) == 8
+    coordinator.cfg.units = 4  # fewer than one address may hold
+    for i in range(10):
+        coordinator.lease(f"sybil{i}", 0, "bad")
+    assert sum(u["ip"] == "bad" for u in coordinator.units.values()) <= 8
+    coordinator.credits["good"] = 1
+    assert coordinator.lease("good", 0, "home")  # proven nodes still get work
+    for u in coordinator.units.values():
+        u["deadline"] = 0
+    assert coordinator.lease("sybil99", 0, "bad") is None  # the address has timed out too often
+    assert coordinator.lease("newcomer", 0, "elsewhere")
+
+
+def test_request_limits(coordinator, tmp_path, monkeypatch):
+    monkeypatch.setattr("vagaatrain.identity.MAX_LIVE", 2)
+    a = Identity(tmp_path / "a")
+    post(coordinator, a, "/peers", {})
+    post(coordinator, a, "/peers", {})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(coordinator, a, "/peers", {})
+    assert e.value.code == 401
+    monkeypatch.setattr("vagaatrain.identity.time.time", lambda: 1e10)  # everything expires
+    assert coordinator.check_request(sign_request(a, coordinator.identity.id, "/x", b""), "/x", b"") == a.id
+    assert len(coordinator.check_request.seen) == 1
+    monkeypatch.setattr("vagaatrain.coordinator.POSTS_PER_MINUTE", 0)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(coordinator, a, "/peers", {})
+    assert e.value.code == 429
 
 
 def test_only_fully_reproduced_text_is_trained_on(coordinator, monkeypatch):
@@ -279,3 +304,21 @@ def test_peer_address_is_observed_not_claimed(coordinator, tmp_path):
     post(coordinator, a, "/peers", {"port": 5000, "host": "victim.example"})
     post(coordinator, a, "/peers", {"port": 22})
     assert post(coordinator, b, "/peers", {"port": 5001})["peers"] == ["http://127.0.0.1:5000"]
+
+
+def test_every_node_leaves_with_the_final_model(coordinator, tmp_path):
+    loaded = []
+    node = Worker(f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}", tmp_path / "n", None)
+    node.engine = type("E", (), {"load_adapter": lambda self, data: loaded.append(data)})()
+    coordinator.state["adapter"] = coordinator.store.add(b"final weights")
+    coordinator.publish("finished")
+    node.run()  # contributed nothing, and still gets it
+    assert loaded == [b"final weights"]
+    assert (tmp_path / "n/model/adapter.safetensors").read_bytes() == b"final weights"
+    assert json.loads((tmp_path / "n/model/job.json").read_text())["phase"] == "finished"
+
+
+def test_version_mismatch_is_explained(coordinator, tmp_path, monkeypatch):
+    monkeypatch.setattr("vagaatrain.worker.PROTOCOL", 999)
+    with pytest.raises(SystemExit, match="please update"):
+        Worker(f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}", tmp_path / "n", None).run()

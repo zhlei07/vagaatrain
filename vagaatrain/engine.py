@@ -84,9 +84,11 @@ class Engine:
         self.peft.eval()
 
     # ---- text -----------------------------------------------------------
-    def encode(self, prompt: str) -> list[int]:
+    def encode(self, prompt: str | list[dict]) -> list[int]:
+        """Accepts one question, or a list of chat messages."""
+        messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
         text = self.tok.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
+            messages, tokenize=False, add_generation_prompt=True
         )
         return self.tok.encode(text, add_special_tokens=False)
 

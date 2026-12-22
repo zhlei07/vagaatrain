@@ -49,6 +49,13 @@
 
 一份作业低于 0.9 就拒收，累计两次封禁。
 
+## 成果归所有人
+
+- 每个节点会**自动收到**每一次发布的新模型，并保存在自己电脑上，断网也能用。
+- `vagaatrain chat` 直接对话；`vagaatrain export --out 目录` 导出标准 PEFT 格式，可以拿去别处用。
+- **没贡献算力的人也能用。** 训练出的权重以 Apache-2.0 发布，不设付费墙，也不收回（基础模型遵循它自己的许可证）。
+- 贡献会按通过核验的 token 数记账。它只代表贡献多少，不是代币，没有金钱价值。
+
 ## 对志愿者的承诺
 
 - 默认只在接通电源（目前仅 macOS 能检测）且 5 分钟没有键鼠操作时工作。空闲状态在两份作业之间检查，所以你回来后，当前这份会先做完。
@@ -64,6 +71,7 @@ uv venv && uv pip install -e '.[dev]'
 .venv/bin/pytest                                  # 快速测试，不加载模型
 .venv/bin/vagaatrain serve                        # 启动协调器，会打印加入链接
 .venv/bin/vagaatrain join '<链接>' --idle-after 0  # 另开终端，加入一个节点
+.venv/bin/vagaatrain chat                         # 和最新模型对话
 scripts/demo.sh runs/demo                         # 2 个诚实节点 + 3 个作弊节点
 ```
 

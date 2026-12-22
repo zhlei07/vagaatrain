@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import tasks
+from . import PROTOCOL, tasks
 from .blobs import BlobStore
 from .identity import Identity, RequestChecker, seal
 from .worker import unit_seeds
@@ -19,7 +19,8 @@ from .worker import unit_seeds
 MAX_BODY = 4 << 20
 PEER_TTL = 600
 UNPROVEN_PER_IP = 8  # open units for all nodes without credit behind one address
-MAX_TIMEOUTS = 2  # per node and round
+MAX_TIMEOUTS = 2  # per node and round; twice that per address for unproven nodes
+POSTS_PER_MINUTE = 600  # per address
 
 
 @dataclass
@@ -74,6 +75,7 @@ class Coordinator:
         self.store = BlobStore(self.home / "chunks")
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue(maxsize=256)
+        self.window, self.posts = 0, Counter()
         self.peers: dict[str, tuple[str, float]] = {}
         self.strikes, self.credits, self.banned = Counter(), Counter(), set()
         self.units: dict[int, dict] = {}
@@ -105,7 +107,7 @@ class Coordinator:
     def publish(self, phase: str):
         c, s = self.cfg, self.state
         doc = {
-            "run": s["run"], "round": s["round"], "phase": phase, "adapter": s["adapter"], "model": c.model,
+            "protocol": PROTOCOL, "run": s["run"], "round": s["round"], "phase": phase, "adapter": s["adapter"], "model": c.model,
             "revision": c.revision, "rank": c.rank, "max_new": c.max_new, "temperature": c.temperature,
         }
         sealed = seal(self.identity, doc)
@@ -133,6 +135,8 @@ class Coordinator:
                 if u["state"] == "leased" and u["deadline"] < now:
                     u["state"] = "expired"
                     u["missed"].add(u["node"])
+                    if not self.credits[u["node"]]:
+                        u["missed_ips"].add(u["ip"])
             if sum(node in u["missed"] for u in units) >= MAX_TIMEOUTS:
                 return None
             for u in units:
@@ -142,15 +146,22 @@ class Coordinator:
             if sum(u["state"] == "submitted" and u["node"] == node for u in units) >= (3 if proven else 1):
                 return None
             open_here = sum(u["state"] in ("leased", "submitted") and u["ip"] == ip and not self.credits[u["node"]] for u in units)
-            if not proven and open_here >= UNPROVEN_PER_IP:
+            missed_here = sum(ip in u["missed_ips"] for u in units)
+            if not proven and (open_here >= UNPROVEN_PER_IP or missed_here >= 2 * MAX_TIMEOUTS):
                 return None
             u = next((u for u in units if u["state"] == "expired" and node not in u["missed"]), None)
             if u is None:
                 # Some spare units, so that one slow node cannot hold up the round.
-                if sum(u["state"] not in ("rejected", "expired") for u in units) >= self.cfg.units * 1.25 + 1:
+                # Leases held by unproven nodes never use up the room of proven ones.
+                busy = sum(
+                    u["state"] in ("submitted", "accepted")
+                    or u["state"] == "leased" and (not proven or self.credits[u["node"]] > 0)
+                    for u in units
+                )
+                if busy >= self.cfg.units * 1.25 + 1:
                     return None
                 unit = self.new_unit()
-                u = self.units[unit["id"]] = {"unit": unit, "missed": set()}
+                u = self.units[unit["id"]] = {"unit": unit, "missed": set(), "missed_ips": set()}
             u |= {"state": "leased", "node": node, "ip": ip, "deadline": now + self.cfg.lease_seconds}
             return u["unit"]
 
@@ -165,6 +176,7 @@ class Coordinator:
             expected = self.cfg.items * self.cfg.samples
             valid = isinstance(completions, list) and len(completions) == expected and all(
                 isinstance(c, list) and 0 < len(c) <= self.cfg.max_new and self.engine.eos not in c[:-1]
+                and (c[-1] == self.engine.eos or len(c) == self.cfg.max_new)  # no early cut-off
                 and all(type(t) is int and 0 <= t < self.engine.vocab for t in c)
                 for c in completions
             )
@@ -179,6 +191,15 @@ class Coordinator:
         with self.lock:
             urls = [url for n, (url, seen) in self.peers.items() if n != node and seen > cutoff and n not in self.banned]
         return random.sample(urls, min(len(urls), 8))
+
+    def allow_post(self, ip: str) -> bool:
+        """Rate limit by address, applied before the costly signature check."""
+        with self.lock:
+            minute = int(time.time() // 60)
+            if minute != self.window:
+                self.window, self.posts = minute, Counter()
+            self.posts[ip] += 1
+            return self.posts[ip] <= POSTS_PER_MINUTE
 
     def note_peer(self, node: str, ip: str, port):
         # The address is the one we saw, never one the node claims. Otherwise a node
@@ -281,7 +302,7 @@ class Coordinator:
 
         # Fresh gate questions every round, so repeated selection cannot overfit them.
         gate = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRAIN_FAMILIES, c.gate_per_level)
-        transfer = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRANSFER_FAMILIES, c.gate_per_level)
+        transfer = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRANSFER_FAMILIES, c.gate_per_level * 3)
         hidden = {t.prompt for t in gate + transfer + tasks.exam("final", tasks.TRAIN_FAMILIES, c.final_per_level)}
 
         chosen = select(samples)
@@ -371,6 +392,8 @@ def serve(coordinator: Coordinator, host: str, port: int) -> ThreadingHTTPServer
             self.json({"error": "not found"}, 404)
 
         def do_POST(self):
+            if not coordinator.allow_post(self.client_address[0]):
+                return self.json({"error": "too many requests"}, 429)
             try:
                 size = int(self.headers.get("Content-Length", ""))
             except ValueError:

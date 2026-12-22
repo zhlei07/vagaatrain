@@ -8,7 +8,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import tasks
+from . import PROTOCOL, tasks
 from .blobs import BlobStore, fetch
 from .idle import may_work
 from .identity import Identity, sign_request, unseal
@@ -50,8 +50,9 @@ class ChunkHandler(BaseHTTPRequestHandler):
 class Worker:
     def __init__(self, link: str, home: Path, share_host: str | None = "127.0.0.1", idle_after: float = 0, batch: int = 64, device=None):
         self.url, self.coordinator = parse_link(link)
-        self.identity = Identity(Path(home) / "node.key")
-        self.store = BlobStore(Path(home) / "chunks")
+        self.home = Path(home)
+        self.identity = Identity(self.home / "node.key")
+        self.store = BlobStore(self.home / "chunks")
         self.idle_after, self.batch, self.device = idle_after, batch, device
         self.name = self.identity.id[:8]
         self.engine, self.adapter, self.port = None, None, 0
@@ -71,7 +72,10 @@ class Worker:
             return json.loads(r.read())
 
     def job(self) -> dict:
-        return unseal(self.coordinator, self.call("/job"))
+        job = unseal(self.coordinator, self.call("/job"))
+        if job.get("protocol") != PROTOCOL:
+            raise SystemExit("this coordinator runs a different version of VagaaTrain; please update")
+        return job
 
     def prepare(self, job: dict):
         if self.engine is None:
@@ -85,9 +89,20 @@ class Worker:
         self.store.prune(set(manifest["chunks"]))
         peers = self.call("/peers", {"port": self.port})["peers"]
         stats = fetch(self.store, manifest, peers, self.url)
-        self.engine.load_adapter(self.store.assemble(manifest))
+        weights = self.store.assemble(manifest)
+        self.engine.load_adapter(weights)
         self.adapter = manifest["sha256"]
+        self.keep(job, weights)
         self.log(f"round {job['round']}: adapter {self.adapter[:8]} ({stats['peers']} chunks from peers, {stats['origin']} from origin, {stats['bad']} bad)")
+
+    def keep(self, job: dict, weights: bytes):
+        """Every node keeps the newest model for its owner to use, even offline."""
+        folder = self.home / "model"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, data in (("adapter.safetensors", weights), ("job.json", json.dumps(job).encode())):
+            tmp = folder / (name + ".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(folder / name)
 
     def produce(self, job: dict, unit: dict) -> list[list[int]]:
         work = unit_seeds(job["run"], job["round"], unit)
@@ -121,8 +136,10 @@ class Worker:
                 time.sleep(10)
                 continue
             try:
-                if self.job()["phase"] == "finished":
-                    self.log("run finished")
+                job = self.job()
+                if job["phase"] == "finished":
+                    self.prepare(job)  # nobody leaves without the final model
+                    self.log("run finished; try the model with: vagaatrain chat")
                     return
                 waiting = None
                 if not self.step():

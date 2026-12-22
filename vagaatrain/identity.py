@@ -10,12 +10,14 @@ import secrets
 import threading
 import time
 from base64 import b64decode, b64encode
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey, MLDSA87PublicKey
 
 MAX_SKEW = 120  # seconds
+MAX_LIVE = 1000  # requests one node may make within the replay window
 
 
 class Identity:
@@ -66,7 +68,9 @@ class RequestChecker:
     """Authenticates requests to one coordinator and accepts each of them only once."""
 
     def __init__(self, audience: str):
-        self.audience, self.seen, self.lock = audience, {}, threading.Lock()
+        self.audience, self.lock = audience, threading.Lock()
+        self.seen: OrderedDict = OrderedDict()  # (node, nonce) -> expiry, oldest first
+        self.live: Counter = Counter()  # unexpired requests by node
 
     def __call__(self, headers, path: str, body: bytes) -> str | None:
         """Return the sender's node id, or None if the request is not authentic."""
@@ -81,10 +85,15 @@ class RequestChecker:
             return None
         node = fingerprint(key)
         with self.lock:
-            self.seen = {k: t for k, t in self.seen.items() if t > now} if len(self.seen) > 10000 else self.seen
-            if self.seen.get((node, nonce), 0) > now:
+            while self.seen and next(iter(self.seen.values())) <= now:
+                (old, _), _ = self.seen.popitem(last=False)
+                self.live[old] -= 1
+                if not self.live[old]:
+                    del self.live[old]
+            if (node, nonce) in self.seen or self.live[node] >= MAX_LIVE:
                 return None
             self.seen[node, nonce] = now + 2 * MAX_SKEW + 1
+            self.live[node] += 1
         return node
 
 

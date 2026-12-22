@@ -6,12 +6,15 @@ import random
 import re
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHUNK = 1 << 20
 PEER_DEADLINE = 30  # seconds for one chunk
 ORIGIN_DEADLINE = 180
+SLOW = 5  # a peer that takes this long to say "not here" is dropped
+PEER_BUDGET = 120  # seconds to spend on peers per file before using only the origin
 HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -92,16 +95,20 @@ def fetch(store: BlobStore, manifest: dict, peers: list[str], origin: str) -> di
     """
     stats = {"peers": 0, "origin": 0, "bad": 0}
     dropped: set[str] = set()
+    give_up = time.monotonic() + PEER_BUDGET
 
     def one(digest: str):
         if store.get(digest) is not None:
             return
         for source in random.sample(peers, len(peers)) + [origin]:
-            if source in dropped:
+            started = time.monotonic()
+            if source in dropped or source != origin and started > give_up:
                 continue
             try:
                 data = _request(source, digest, ORIGIN_DEADLINE if source == origin else PEER_DEADLINE)
             except FileNotFoundError:
+                if source != origin and time.monotonic() - started > SLOW:
+                    dropped.add(source)
                 continue  # the peer may simply not have this chunk yet
             except (OSError, http.client.HTTPException, ValueError):
                 if source != origin:
