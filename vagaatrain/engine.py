@@ -3,6 +3,7 @@
 import inspect
 import math
 import random
+import time
 
 import torch
 from peft import LoraConfig, get_peft_model, get_peft_model_state_dict, set_peft_model_state_dict
@@ -51,7 +52,7 @@ class Engine:
     def __init__(self, model_id: str, revision: str | None = None, device: str | None = None, rank: int = 16):
         self.device = device or pick_device()
         self.tok = AutoTokenizer.from_pretrained(model_id, revision=revision)
-        base = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, dtype=torch.bfloat16)
+        base = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False)
         torch.manual_seed(0)
         config = LoraConfig(
             r=rank, lora_alpha=2 * rank, lora_dropout=0.0, task_type="CAUSAL_LM",
@@ -73,6 +74,10 @@ class Engine:
     def export_adapter(self) -> bytes:
         state = get_peft_model_state_dict(self.peft)
         return st_save({k: v.detach().to("cpu", torch.float16).contiguous() for k, v in sorted(state.items())})
+
+    def base_adapter(self) -> bytes:
+        """An adapter that changes nothing: the original model."""
+        return st_save({k: v * 0 if "lora_B" in k else v for k, v in st_load(self.export_adapter()).items()})
 
     def load_adapter(self, data: bytes):
         """safetensors only: a volunteer must never unpickle something from the network."""
@@ -175,7 +180,8 @@ class Engine:
                 j = slice(i, i + 256)
                 logits = hidden[j].float() @ self.head.T
                 expected += choose(logits, seed_t[j], steps[j], temperature).tolist()
-                sure = logits.max(-1).values / temperature - (logits / temperature).logsumexp(-1)
+                scaled = logits / (temperature or 1)
+                sure = scaled.max(-1).values - scaled.logsumexp(-1)
                 unsure += (sure < math.log(0.99)).tolist()
             given, i = [t for x in c for t in x], 0
             for x in c:
@@ -212,17 +218,22 @@ class Engine:
             hidden.backward(grad)
         return total
 
-    def train(self, samples: list[tuple[list[int], list[int]]], lr: float, epochs: int, batch: int, seed: int) -> list[float]:
+    def train(self, samples: list[tuple[list[int], list[int]]], lr: float, epochs: int, batch: int, seed: int, stop_at: float = math.inf) -> list[float]:
+        """stop_at is a Unix time. The learning rate falls to zero by then."""
         params = [p for p in self.peft.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
         rng, losses = random.Random(seed), []
         total = epochs * ((len(samples) + batch - 1) // batch)
         self.peft.train()
+        begun = time.time()
         for _ in range(epochs):
             order = rng.sample(samples, len(samples))
             for s in range(0, len(order), batch):
+                if time.time() >= stop_at:
+                    break
                 loss = self._backward(order[s : s + batch])
-                scale = min(1.0, (len(losses) + 1) / 5) * (1 - len(losses) / total)
+                done = max(len(losses) / total, (time.time() - begun) / (stop_at - begun))
+                scale = min(1.0, (len(losses) + 1) / 5) * max(0.0, 1 - done)
                 for g in opt.param_groups:
                     g["lr"] = lr * scale
                 torch.nn.utils.clip_grad_norm_(params, 1.0)

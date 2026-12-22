@@ -1,0 +1,498 @@
+"""A node. Every node is equal: it works, checks, and decides for itself.
+
+A round has three phases, set by the clock in the network's rules:
+  sampling  public randomness gives every node its own tasks; nodes publish their answers
+  training  nodes with --train check those answers, train on them and publish a candidate
+  exam      new randomness makes the questions; candidates publish their answers; every
+            node checks them and switches to the strongest model that is proven better
+"""
+
+import gzip
+import json
+import random
+import secrets
+import sys
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+from . import rules, tasks
+from .beacon import Beacon
+from .blobs import BlobStore, fetch, is_digest, is_manifest
+from .identity import KINDS, Identity, RecordBook, make_record, work_seconds
+from .idle import may_work
+from .net import Net
+from .network import Network, unpack
+
+BASE = "base"  # the name of the original, untrained model
+MAX_CONTENDERS = 8
+MAX_FAILED_STRANGERS = 20  # bad units from unknown nodes we check per round before ignoring the rest
+MAX_PEERS = 256
+STRIKES = 2
+MARGIN = 10  # seconds for a record to spread before its deadline
+LR, EPOCHS, BATCH, KEEP_ROUNDS = 1e-4, 2, 16, 3  # a trainer's own choice, not a rule of the network
+
+
+def pack(data) -> bytes:
+    return gzip.compress(json.dumps(data).encode(), mtime=0)
+
+
+class Node:
+    def __init__(self, network: Network, home: Path, peers=(), mode="private", relays=None, train=False, idle_after=0.0, batch=64, device=None, engine=None, sandbox=None):
+        self.network, self.home, self.train, self.idle_after, self.batch, self.device = network, Path(home), train, idle_after, batch, device
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.identity = Identity(self.home / "node.key")
+        self.name = self.identity.id[:8]
+        self.store = BlobStore(self.home / "chunks")
+        self.engine, self.sandbox, self.loaded = engine, sandbox, None
+        self.state_path = self.home / f"state-{network.id[:16]}.json"
+        self.state = {"champion": None, "levels": rules.clean_levels(None), "lineage": [], "credits": {}, "strikes": {}, "peers": [], "used": [-1, 0], "data": []}
+        if self.state_path.exists():
+            self.state |= json.loads(self.state_path.read_text())
+        self.credits, self.strikes = Counter(self.state["credits"]), Counter(self.state["strikes"])
+        self.book, self.lock = RecordBook(network), threading.Lock()
+        self.beacon = Beacon(network.beacon, self._beacon_from_peers)
+        self.peers: dict[str, float] = {}  # address -> last time it answered
+        self.blocked, self.refused = set(), set()
+        self.heads: dict[str, dict] = {}  # address -> the model that peer uses
+        self.rejected = set()
+        self.number, self.fresh = -1, self.state["champion"] is None
+        self.failed_strangers, self.unit_seconds = 0, 0.0
+        self.net = Net(network.id, self.home / "transport.key", self.answer, mode, relays)
+        for address in [*peers, *self.state["peers"]]:
+            self.learn(address)
+
+    # ---- small things ---------------------------------------------------------
+    def log(self, event: str, **data):
+        with open(self.home / "ledger.jsonl", "a") as f:
+            f.write(json.dumps({"time": round(time.time(), 1), "round": self.number, "event": event, **data}) + "\n")
+        sys.stdout.write(f"[{self.name}] {event} " + " ".join(f"{k}={v}" for k, v in data.items()) + "\n")
+        sys.stdout.flush()
+
+    def save(self):
+        with self.lock:
+            best = sorted(self.peers, key=self.peers.get, reverse=True)[:32]
+        self.state |= {"credits": dict(self.credits), "strikes": dict(self.strikes), "peers": best}
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state))
+        tmp.replace(self.state_path)
+
+    @property
+    def champion(self) -> str:
+        return self.state["champion"]["sha256"] if self.state["champion"] else BASE
+
+    def link(self) -> str:
+        with self.lock:
+            others = sorted(self.peers, key=self.peers.get, reverse=True)[:3]
+        return self.network.link([self.net.address, *others])
+
+    # ---- peers ------------------------------------------------------------------
+    def learn(self, address):
+        try:
+            if isinstance(address, str) and len(address) < 300 and address not in self.blocked:
+                self.net.parse(address)
+                with self.lock:
+                    if len(self.peers) < MAX_PEERS:
+                        self.peers.setdefault(address, 0.0)
+        except ValueError:
+            pass  # for example a relay that is not on our list
+
+    def some_peers(self, count: int) -> list[str]:
+        with self.lock:
+            return random.sample(list(self.peers), min(count, len(self.peers)))
+
+    def answer(self, operation: str, argument, caller: str) -> bytes | None:
+        """Reply to a peer. Everything here is public and read-only."""
+        if operation == "sync":
+            if str(argument["address"]).partition("@")[0] == caller:
+                self.learn(argument["address"])
+            ids = self.book.ids() if argument["round"] == self.book.number else []
+            champion = self.state["champion"] and {"model": self.state["champion"], "levels": self.state["levels"]}
+            return json.dumps({"peers": self.some_peers(8), "ids": ids, "head": champion}).encode()
+        if operation == "records" and isinstance(argument, list):
+            return json.dumps([r for r in map(self.book.get, argument[:16]) if r]).encode()
+        if operation == "chunk":
+            return self.store.get(argument)
+        if operation == "beacon":
+            return self.beacon.signature(argument)
+
+    def _beacon_from_peers(self, number: int):
+        for peer in self.some_peers(3):
+            try:
+                if data := self.net.ask(peer, "beacon", number, 10):
+                    yield data
+            except OSError:
+                continue
+
+    def sync(self, peer: str):
+        """Exchange news with one peer."""
+        number = self.book.number
+        try:
+            reply = rules.load_json(self.net.ask(peer, "sync", {"address": self.net.address, "round": number}, 20) or b"")
+            if not isinstance(reply, dict) or not all(isinstance(reply.get(k), list) for k in ("peers", "ids")):
+                raise ValueError
+            with self.lock:
+                self.peers[peer] = time.time()
+            for address in reply["peers"][:8]:
+                self.learn(address)
+            head = reply.get("head")
+            if isinstance(head, dict) and is_manifest(head.get("model"), 1 << 32):
+                self.heads[peer] = head
+            missing = [i for i in reply["ids"][: RecordBook.LIMIT] if is_digest(i) and i not in self.refused and self.book.get(i) is None]
+            for i in range(0, len(missing), 16):
+                records = rules.load_json(self.net.ask(peer, "records", missing[i : i + 16], 20) or b"")
+                if not isinstance(records, list):
+                    raise ValueError
+                got = [self.book.add(r) if isinstance(r, str) else "bad" for r in records]
+                if self.book.number != number:
+                    return  # a new round began meanwhile
+                if "bad" in got:
+                    raise ValueError
+                self.refused.update(j for j in missing[i : i + 16] if self.book.get(j) is None)
+        except OSError:
+            with self.lock:
+                if self.peers.get(peer, 0) < time.time() - 3600 and len(self.peers) > 8:
+                    self.peers.pop(peer, None)
+        except ValueError:  # it sends nonsense or forged records
+            self.blocked.add(peer)
+            with self.lock:
+                self.peers.pop(peer, None)
+
+    def gossip(self, every: float):
+        while True:
+            with self.lock:
+                good = [p for p, seen in self.peers.items() if seen > time.time() - 600]
+            # Mostly peers that answer, so that a list full of dead addresses cannot isolate us.
+            for peer in {*random.sample(good, min(2, len(good))), *self.some_peers(1 if good else 3)}:
+                try:
+                    self.sync(peer)
+                except Exception as e:
+                    print(f"[{self.name}] sync failed: {type(e).__name__}: {e}", flush=True)
+            time.sleep(every * random.uniform(0.7, 1.3))
+
+    def publish(self, kind: str, index: int, body: dict, deadline: float) -> bool:
+        raw = make_record(self.identity, self.network, self.number, self.random, kind, index, body | {"at": self.net.address}, deadline)
+        return raw is not None and self.book.add(raw) == "new"
+
+    def download(self, manifest: dict, author: str | None = None, budget: float = 120) -> bytes:
+        if author:
+            self.learn(author)
+        first = [author] if author in self.peers else []
+        sources = first + [p for p in self.some_peers(12) if p != author]
+        fetch(self.store, manifest, sources, lambda peer, digest: self.net.ask(peer, "chunk", digest, 60), max(5, budget))
+        return self.store.assemble(manifest)
+
+    # ---- models -------------------------------------------------------------------
+    def ready(self):
+        if self.engine is None:
+            from .engine import Engine
+
+            print(f"[{self.name}] loading {self.network.model}", flush=True)
+            self.engine = Engine(self.network.model, self.network.revision, self.device, self.network.rank)
+        if self.sandbox is None:
+            from .sandbox import Sandbox
+
+            self.sandbox = Sandbox()
+        if not hasattr(self, "base"):
+            self.base = self.engine.base_adapter()
+
+    def load(self, manifest: dict | None, author: str | None = None, budget: float = 120):
+        name = manifest["sha256"] if manifest else BASE
+        if self.loaded != name:
+            self.loaded = None
+            self.engine.load_adapter(self.download(manifest, author, budget) if manifest else self.base)
+            self.loaded = name
+
+    def fits(self, manifest) -> bool:
+        return is_manifest(manifest, len(self.base) + 65536)
+
+    def adopt(self, manifest: dict, levels, how: dict, data: dict | None = None):
+        """Switch to a model and keep it for this machine's owner, usable offline."""
+        weights = self.store.assemble(manifest)
+        self.state |= {"champion": manifest, "levels": rules.clean_levels(levels)}
+        self.state["lineage"] = (self.state["lineage"] + [{"round": self.number, "model": manifest["sha256"], "data": data, **how}])[-200:]
+        self.fresh = False
+        folder = self.home / "model"
+        folder.mkdir(exist_ok=True)
+        about = {"model": self.network.model, "revision": self.network.revision, "rank": self.network.rank, "round": self.number, "adapter": manifest}
+        for name, content in (("adapter.safetensors", weights), ("job.json", json.dumps(about).encode())):
+            tmp = folder / (name + ".tmp")
+            tmp.write_bytes(content)
+            tmp.replace(folder / name)
+        self.log("adopted", model=manifest["sha256"][:8], **how)
+        self.save()
+
+    # ---- sampling -------------------------------------------------------------------
+    def make_unit(self) -> bool:
+        used_round, used = self.state["used"]
+        index = used if used_round == self.number else 0
+        end = self.network.sampling_ends(self.number) - MARGIN
+        if index >= self.network.units or time.time() + self.unit_seconds >= end:
+            return False
+        started = time.time()
+        self.load(self.state["champion"])
+        work = rules.unit_work(self.network, self.random, self.identity.id, index, self.state["levels"])
+        answers = self.produce(work)
+        # The levels travel with the unit. If checkers used their own idea of them, a peer that
+        # lied to us about the levels could make honest work look forged.
+        body = {"model": self.champion, "levels": self.state["levels"], "file": self.store.add(pack(answers))}
+        sampled = time.time() - started
+        self.state["used"] = [self.number, index + 1]
+        sent = self.publish("unit", index, body, end)
+        self.unit_seconds = time.time() - started
+        self.log("unit", index=index, tokens=sum(map(len, answers)), seconds=round(sampled, 1), sent=sent)
+        if sent and self.train:
+            self.samples += rules.judge_unit(self.network, self.engine, self.sandbox, work, answers)[0]
+        return True
+
+    def produce(self, work) -> list[list[int]]:
+        n = self.network
+        return self.engine.sample([self.engine.encode(t.prompt) for t, _ in work], [s for _, s in work], n.max_new, n.temperature, self.batch)
+
+    # ---- training -------------------------------------------------------------------
+    def next_unit(self) -> dict | None:
+        """The next unit to check: known good nodes first, and strangers one unit at a time."""
+        waiting = [r for r in self.book.of("unit") if r["id"] not in self.judged and r["node"] != self.identity.id and self.strikes[r["node"]] < STRIKES and r["body"].get("model") == self.champion]
+        known = [r for r in waiting if self.credits[r["node"]]]
+        if known:
+            return max(known, key=lambda r: (self.credits[r["node"]], r["id"]))
+        if waiting and self.failed_strangers < MAX_FAILED_STRANGERS:
+            return random.choice(waiting)
+        return None
+
+    def check_unit(self, r: dict):
+        self.judged.add(r["id"])
+        n, body, node = self.network, r["body"], r["node"]
+        count = n.items * n.samples
+        limit = count * n.max_new * 8 + 1000
+        samples, match, why = [], 0.0, "checked"
+        try:
+            if not is_manifest(body.get("file"), limit):
+                raise ValueError("bad manifest")
+            answers = rules.load_json(unpack(self.download(body["file"], body.get("at"), 30), limit))
+            if not rules.valid_answers(answers, count, self.engine, n.max_new):
+                raise ValueError("bad answers")
+            self.load(self.state["champion"])
+            work = rules.unit_work(n, self.random, node, r["index"], rules.clean_levels(body.get("levels")))
+            samples, match = rules.judge_unit(n, self.engine, self.sandbox, work, answers)
+        except OSError:
+            why = "unavailable"
+        except Exception as e:
+            why = f"malformed ({type(e).__name__})"
+        if samples:
+            self.credits[node] += 1
+            self.samples += [s | {"node": node} for s in samples]
+        else:
+            self.failed_strangers += not self.credits[node]
+            if why != "unavailable":  # an honest node would never send this
+                self.strikes[node] += 1
+        self.log("check", node=node[:8], ok=bool(samples), match=round(match, 3), why=why, strikes=self.strikes[node])
+
+    def make_candidate(self):
+        self.trained = True
+        n, number = self.network, self.number
+        ready_by = n.exam_begins(number) - MARGIN - work_seconds(n.pow_bits + KINDS["candidate"])
+        while (r := self.next_unit()) and time.time() < n.sampling_ends(number) + n.train_seconds / 4:
+            self.check_unit(r)
+        chosen = rules.select(self.samples)
+        # Data from earlier rounds stays useful as long as the model did not change branch.
+        self.state["data"] = [d for d in self.state["data"] if d["round"] > number - KEEP_ROUNDS] + [
+            {"round": number, "prompt": s["prompt"], "completion": s["completion"]} for s in chosen
+        ]
+        usable = [(d["prompt"], d["completion"]) for d in self.state["data"]]
+        levels, rates = rules.next_levels(self.state["levels"], self.samples)
+        self.log("collected", samples=len(self.samples), chosen=len(chosen), training_on=len(usable), pass_rate=rates, levels=self.state["levels"])
+        if not chosen or time.time() > ready_by - n.train_seconds / 10:
+            return
+        self.load(self.state["champion"])
+        self.loaded = None
+        started = time.time()
+        losses = self.engine.train(usable, LR, EPOCHS, BATCH, seed=secrets.randbits(32), stop_at=ready_by)
+        if not losses or losses[-1] != losses[-1]:
+            return
+        weights = self.engine.export_adapter()
+        data = gzip.compress("\n".join(map(json.dumps, [{"type": "sample", **s} for s in self.samples] + [{"type": "trained_on", "prompt": p, "completion": c} for p, c in usable])).encode(), mtime=0)
+        body = {"model": self.store.add(weights), "parent": self.champion, "levels": levels, "data": self.store.add(data)}
+        sent = self.publish("candidate", 0, body, n.exam_begins(number) - MARGIN)
+        self.log("trained", steps=len(losses), first_loss=round(losses[0], 3), last_loss=round(losses[-1], 3), seconds=round(time.time() - started), candidate=body["model"]["sha256"][:8], sent=sent)
+        self.mine = body if sent else None
+
+    # ---- exam -----------------------------------------------------------------------
+    def exam(self) -> rules.Exam | None:
+        if self.questions is None:
+            seed = self.beacon.at(self.network.exam_begins(self.number))
+            self.questions = seed and rules.Exam(seed, self.network.per_level)
+        return self.questions
+
+    def sit_exam(self):
+        """Publish our candidate's answers, together with those of the model it wants to replace."""
+        self.sat = True
+        if not self.mine:
+            return
+        sheets = {}
+        for name, manifest in (("old", self.state["champion"]), ("new", self.mine["model"])):
+            self.load(manifest)
+            sheets[name] = self.exam().write(self.engine, self.network.max_new)
+        sent = self.publish("answers", 0, {"file": self.store.add(pack(sheets))}, self.network.answers_due(self.number) - MARGIN)
+        self.log("answered", sent=sent)
+
+    def choose(self):
+        """Check every candidate's answers and take the strongest model that is proven better."""
+        self.chosen = True
+        n, exam, end = self.network, self.exam(), self.network.begins(self.number + 1)
+        sheets = {r["node"]: r["body"] for r in self.book.of("answers")}
+        entries = [r for r in self.book.of("candidate") if r["node"] in sheets and self.strikes[r["node"]] < STRIKES]
+        entries.sort(key=lambda r: (-self.credits[r["node"]], tasks.derive(self.random, r["id"])))
+        old, contenders, bodies = None, {}, {}
+        limit = len(exam.questions) * n.max_new * 16 + 1000
+        for r in entries[:MAX_CONTENDERS]:
+            body, sheet, who = r["body"], sheets[r["node"]], r["node"]
+            left = end - time.time()
+            if left < n.exam_seconds / 20:
+                break
+            try:
+                if not self.fits(body.get("model")) or not is_manifest(sheet.get("file"), limit):
+                    raise ValueError("bad manifest")
+                name = body["model"]["sha256"]
+                if name in contenders or name == self.champion:
+                    continue
+                data = rules.load_json(unpack(self.download(sheet["file"], sheet.get("at"), left / 4), limit))
+                if old is None and body.get("parent") == self.champion:
+                    self.load(self.state["champion"])
+                    checked = exam.verify(self.engine, data["old"], n.max_new)
+                    old = checked and exam.grade(self.engine, self.sandbox, checked)
+                self.load(body["model"], body.get("at"), left / 3)
+                checked = exam.verify(self.engine, data["new"], n.max_new)
+                if checked is None:
+                    raise ValueError("forged answers")
+                contenders[name], bodies[name] = exam.grade(self.engine, self.sandbox, checked), body
+            except OSError:
+                self.log("candidate", node=who[:8], ok=False, why="unavailable")
+            except Exception as e:
+                self.strikes[who] += 1
+                self.log("candidate", node=who[:8], ok=False, why=f"{type(e).__name__}: {e}"[:120])
+        if not contenders:
+            return self.log("exam", candidates=len(entries), result="no valid candidate")
+        if old is None:
+            self.load(self.state["champion"])
+            old = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+        winner, report = rules.decide(n, old, contenders)
+        for name, result in report.items():
+            self.log("exam", candidate=name[:8], **result)
+        if winner:
+            body = bodies[winner]
+            data = body.get("data") if is_manifest(body.get("data"), 1 << 28) else None
+            self.adopt(body["model"], body.get("levels"), report[winner], data)
+            try:
+                if data:
+                    self.download(data, body.get("at"), 30)  # keep the training data public
+            except OSError:
+                pass
+
+    def catch_up(self):
+        """If peers use another model, test it on private questions that nobody could prepare for.
+
+        A new node knows nothing yet, so it moves on moderate evidence. Later it needs proof.
+        """
+        names = list({h["model"]["sha256"] for h in list(self.heads.values())})
+        for name in random.sample(names, len(names)):
+            if name == self.champion or name in self.rejected:
+                continue
+            peer, head = next((p, h) for p, h in list(self.heads.items()) if h["model"]["sha256"] == name)
+            if not self.fits(head["model"]):
+                continue
+            exam, n = rules.Exam(secrets.token_hex(16), max(1, self.network.per_level // 2)), self.network
+            try:
+                self.load(head["model"], peer)
+                new = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+            except (OSError, ValueError):
+                self.rejected.add(name)
+                return
+            self.load(self.state["champion"])
+            old = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+            p = rules.compare(old["gate"], new["gate"])
+            how = {"gate": [rules.share(old["gate"]), rules.share(new["gate"])], "p": round(p, 5), "from": "peer"}
+            if p < (0.25 if self.fresh else n.alpha):
+                self.adopt(head["model"], head.get("levels"), how)
+            else:
+                if not self.fresh:
+                    self.rejected.add(name)
+                self.log("kept", instead_of=name[:8], **how)
+            return  # one per round, so that strangers cannot keep us busy
+
+    # ---- main loop --------------------------------------------------------------------
+    def open_round(self, number: int, seed: str):
+        self.number, self.random = number, seed
+        self.book.open(number, seed)
+        self.samples, self.judged, self.refused = [], set(), set()
+        self.trained = self.sat = self.chosen = False
+        self.mine, self.questions, self.failed_strangers = None, None, 0
+        keep = {c for m in [self.state["champion"], *(x["data"] for x in self.state["lineage"][-50:])] if m for c in m["chunks"]}
+        self.store.prune(keep)
+        self.save()
+        self.log("round", model=self.champion[:8], peers=len(self.peers))
+
+    def step(self) -> bool:
+        """Do the next piece of work. False if there is nothing to do right now."""
+        n, now = self.network, time.time()
+        number = n.round_at(now)
+        if number < 0:
+            return False
+        if number != self.number:
+            seed = self.beacon.at(n.begins(number))
+            if seed is None:
+                return False
+            self.open_round(number, seed)
+            self.catch_up()
+            return True
+        if now < n.sampling_ends(number):
+            if self.train and (r := self.next_unit()):
+                self.check_unit(r)
+                return True
+            return self.make_unit()
+        if now < n.exam_begins(number):
+            if self.train and not self.trained:
+                self.make_candidate()
+                return True
+            return False
+        if self.exam() is None:
+            return False
+        if not self.sat and now < n.answers_due(number):
+            self.sit_exam()
+            return True
+        if not self.chosen and now >= n.answers_due(number) + 1:
+            self.choose()
+            return True
+        return False
+
+    def start(self):
+        every = min(5.0, self.network.length / 60)
+        threading.Thread(target=self.gossip, args=(every,), daemon=True).start()
+
+    def run(self, rounds: int | None = None):
+        self.start()
+        self.ready()
+        last, paused = None, False
+        while True:
+            now_round = self.network.round_at(time.time())
+            if last is None and now_round >= 0:
+                last = now_round + rounds if rounds else float("inf")
+            if last is not None and now_round >= last:
+                self.save()
+                return
+            ok, reason = may_work(self.idle_after)
+            if not ok:
+                if not paused:
+                    print(f"[{self.name}] paused: {reason}", flush=True)
+                paused = True
+                time.sleep(10)
+                continue
+            paused = False
+            try:
+                if not self.step():
+                    time.sleep(1)
+            except Exception as e:  # a volunteer's node should outlive one bad moment
+                self.loaded = None
+                self.log("error", what=f"{type(e).__name__}: {e}"[:300])
+                time.sleep(3)

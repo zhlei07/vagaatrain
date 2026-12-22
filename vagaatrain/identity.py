@@ -1,34 +1,34 @@
-"""ML-DSA-87 identities, signed requests and signed job documents.
-
-Public keys are 2.5 KB, so nodes and join links use the key's SHA-256 fingerprint.
-"""
+"""ML-DSA-87 identities, signed records and the proof of work that makes identities costly."""
 
 import hashlib
 import json
 import os
-import secrets
 import threading
 import time
 from base64 import b64decode, b64encode
-from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey, MLDSA87PublicKey
 
-MAX_SKEW = 120  # seconds
-MAX_LIVE = 1000  # requests one node may make within the replay window
+MAX_RECORD = 24 << 10
+KINDS = {"unit": 0, "candidate": 3, "answers": 0}  # extra bits of work
+
+
+def private_file(path: Path, make) -> bytes:
+    path = Path(path)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(make())
+    return path.read_bytes()
 
 
 class Identity:
     def __init__(self, path: Path):
-        path = Path(path)
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(MLDSA87PrivateKey.generate().private_bytes_raw())  # the 32-byte seed
-        self._key = MLDSA87PrivateKey.from_seed_bytes(path.read_bytes())
+        self._key = MLDSA87PrivateKey.from_seed_bytes(private_file(path, lambda: MLDSA87PrivateKey.generate().private_bytes_raw()))
         self.public = b64encode(self._key.public_key().public_bytes_raw()).decode()
         self.id = fingerprint(self.public)
 
@@ -42,69 +42,121 @@ def fingerprint(public: str) -> str:
 
 def verify(public: str, data: bytes, sig: str) -> bool:
     try:
-        key = MLDSA87PublicKey.from_public_bytes(b64decode(public, validate=True))
-        key.verify(b64decode(sig, validate=True), data)
+        MLDSA87PublicKey.from_public_bytes(b64decode(public, validate=True)).verify(b64decode(sig, validate=True), data)
         return True
     except (InvalidSignature, ValueError):
         return False
 
 
-def _message(audience: str, path: str, stamp: str, nonce: str, body: bytes) -> bytes:
-    return f"vagaatrain-request\n{audience}\n{path}\n{stamp}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode()
+# ---- proof of work ----------------------------------------------------------------
+def _work(text: str, nonce: int) -> int:
+    """scrypt needs 16 MB per try, so graphics cards and special chips gain little."""
+    digest = hashlib.scrypt(hashlib.sha256(text.encode()).digest(), salt=b"vagaatrain%d" % nonce, n=1 << 14, r=8, p=1, maxmem=64 << 20, dklen=8)
+    return int.from_bytes(digest, "big")
 
 
-def sign_request(identity: Identity, audience: str, path: str, body: bytes) -> dict:
-    """audience is the coordinator's node id, so another coordinator cannot reuse the request."""
-    stamp, nonce = str(int(time.time())), secrets.token_hex(16)
-    return {
-        "X-VT-Key": identity.public,
-        "X-VT-Time": stamp,
-        "X-VT-Nonce": nonce,
-        "X-VT-Sig": identity.sign(_message(audience, path, stamp, nonce, body)),
-    }
+def worked(text: str, nonce: int, bits: int) -> bool:
+    return _work(text, nonce) >> (64 - bits) == 0
 
 
-class RequestChecker:
-    """Authenticates requests to one coordinator and accepts each of them only once."""
+def work(text: str, bits: int, deadline: float = float("inf")) -> int | None:
+    threads = max(1, min(4, (os.cpu_count() or 2) // 2))
+    with ThreadPoolExecutor(threads) as pool:  # scrypt releases the interpreter lock
+        nonce = 0
+        while time.time() < deadline:
+            tries = range(nonce, nonce + threads)
+            for n, good in zip(tries, pool.map(lambda n: worked(text, n, bits), tries)):
+                if good:
+                    return n
+            nonce += threads
+    return None
 
-    def __init__(self, audience: str):
-        self.audience, self.lock = audience, threading.Lock()
-        self.seen: OrderedDict = OrderedDict()  # (node, nonce) -> expiry, oldest first
-        self.live: Counter = Counter()  # unexpired requests by node
 
-    def __call__(self, headers, path: str, body: bytes) -> str | None:
-        """Return the sender's node id, or None if the request is not authentic."""
-        key, stamp, nonce, sig = (headers.get(f"X-VT-{h}", "") for h in ("Key", "Time", "Nonce", "Sig"))
-        now = time.time()
-        try:
-            if abs(now - int(stamp)) > MAX_SKEW or not 16 <= len(nonce) <= 64:
-                return None
-        except ValueError:
+def work_seconds(bits: int) -> float:
+    """Rough time that is almost always enough."""
+    return 0.03 * 2**bits
+
+
+# ---- records ------------------------------------------------------------------------
+def make_record(identity: Identity, network, number: int, beacon: str, kind: str, index: int, body: dict, deadline=float("inf")) -> str | None:
+    """A signed statement with proof of work. The beacon stops anyone from working ahead."""
+    text = json.dumps({
+        "network": network.id, "round": number, "beacon": beacon, "kind": kind, "index": index, "body": body, "key": identity.public,
+    }, sort_keys=True)
+    nonce = work(text, network.pow_bits + KINDS[kind], deadline)
+    if nonce is None:
+        return None
+    return json.dumps({"text": text, "nonce": nonce, "sig": identity.sign(f"vagaatrain-record\n{nonce}\n{text}".encode())})
+
+
+def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
+    """Check a record from a stranger, cheapest checks first. None if anything is wrong."""
+    try:
+        if len(raw) > MAX_RECORD:
             return None
-        if not verify(key, _message(self.audience, path, stamp, nonce, body), sig):
+        outer = json.loads(raw)
+        text, nonce, sig = outer["text"], outer["nonce"], outer["sig"]
+        r = json.loads(text)
+        top = network.units if r["kind"] == "unit" else 1
+        if (
+            set(outer) != {"text", "nonce", "sig"} or r["network"] != network.id or type(r["round"]) is not int or r["round"] != number
+            or r["beacon"] != beacon or type(nonce) is not int or not 0 <= nonce < 1 << 63
+            or type(r["index"]) is not int or not 0 <= r["index"] < top or not isinstance(r["body"], dict)
+            or not verify(r["key"], f"vagaatrain-record\n{nonce}\n{text}".encode(), sig)
+            or not worked(text, nonce, network.pow_bits + KINDS[r["kind"]])
+        ):
             return None
-        node = fingerprint(key)
+        return {"id": hashlib.sha256(text.encode()).hexdigest(), "node": fingerprint(r["key"]), "kind": r["kind"], "index": r["index"], "body": r["body"], "raw": raw}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+class RecordBook:
+    """Records of one round. One record per node, kind and index: the first one we saw."""
+
+    LIMIT = 5000
+
+    def __init__(self, network):
+        self.network, self.lock = network, threading.Lock()
+        self.number, self.beacon = -1, ""
+        self.items: dict[str, dict] = {}
+        self.slots: set = set()
+
+    def open(self, number: int, beacon: str):
         with self.lock:
-            while self.seen and next(iter(self.seen.values())) <= now:
-                (old, _), _ = self.seen.popitem(last=False)
-                self.live[old] -= 1
-                if not self.live[old]:
-                    del self.live[old]
-            if (node, nonce) in self.seen or self.live[node] >= MAX_LIVE:
-                return None
-            self.seen[node, nonce] = now + 2 * MAX_SKEW + 1
-            self.live[node] += 1
-        return node
+            if number != self.number:
+                self.number, self.beacon, self.items, self.slots = number, beacon, {}, set()
 
+    def add(self, raw: str, now: float | None = None) -> str:
+        """Returns "new", "known", "late" or "bad"."""
+        number, beacon = self.number, self.beacon
+        r = read_record(raw, self.network, number, beacon)
+        if r is None:
+            return "bad"
+        now = now or time.time()
+        n = self.network
+        due = {"unit": n.sampling_ends(number), "candidate": n.exam_begins(number), "answers": n.answers_due(number)}[r["kind"]]
+        # A candidate that arrives after the questions are out may have been trained on them.
+        if now >= due:
+            return "late"
+        slot = (r["node"], r["kind"], r["index"])
+        with self.lock:
+            if slot in self.slots or number != self.number:
+                return "known"
+            if len(self.items) >= self.LIMIT:
+                return "late"
+            self.slots.add(slot)
+            self.items[r["id"]] = r
+        return "new"
 
-def seal(identity: Identity, doc: dict) -> dict:
-    """Sign a job document. The exact signed text travels with the signature."""
-    text = json.dumps(doc, sort_keys=True)
-    return {"doc": text, "key": identity.public, "sig": identity.sign(b"vagaatrain-job\n" + text.encode())}
+    def ids(self) -> list[str]:
+        with self.lock:
+            return list(self.items)
 
+    def get(self, record_id: str) -> str | None:
+        r = self.items.get(record_id)
+        return r and r["raw"]
 
-def unseal(coordinator_id: str, sealed: dict) -> dict:
-    data = b"vagaatrain-job\n" + sealed["doc"].encode()
-    if fingerprint(sealed["key"]) != coordinator_id or not verify(sealed["key"], data, sealed["sig"]):
-        raise ValueError("job document is not signed by the coordinator in the join link")
-    return json.loads(sealed["doc"])
+    def of(self, kind: str) -> list[dict]:
+        with self.lock:
+            return [r for r in self.items.values() if r["kind"] == kind]

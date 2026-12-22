@@ -1,55 +1,31 @@
 """Content-addressed chunk storage and swarm download (the ed2k/BitTorrent part)."""
 
 import hashlib
-import http.client
 import random
 import re
-import socket
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHUNK = 1 << 20
-PEER_DEADLINE = 30  # seconds for one chunk
-ORIGIN_DEADLINE = 180
-SLOW = 5  # a peer that takes this long to say "not here" is dropped
-PEER_BUDGET = 120  # seconds to spend on peers per file before using only the origin
-HEX = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _request(source: str, digest: str, deadline: float) -> bytes:
-    """Get one chunk within a hard time limit, however slowly the other side trickles.
-
-    http.client follows no redirects and uses no proxy, which is what we want with peers.
-    """
-    conn = http.client.HTTPConnection(source.removeprefix("http://"), timeout=5)
-    conn.connect()
-    sock = conn.sock
-
-    def abort():
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    timer = threading.Timer(deadline, abort)
-    timer.daemon = True
-    timer.start()
-    try:
-        conn.request("GET", f"/chunk/{digest}")
-        response = conn.getresponse()
-        if response.status == 404:
-            raise FileNotFoundError(digest)
-        return response.read(CHUNK + 1)
-    finally:
-        timer.cancel()
-        conn.close()
-        sock.close()
+BUDGET = 300  # seconds for one file
+HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def is_digest(text) -> bool:
+    return isinstance(text, str) and bool(HEX.fullmatch(text))
+
+
+def is_manifest(m, limit: int) -> bool:
+    """A manifest from a stranger must be well formed and must not promise a huge file."""
+    return (
+        isinstance(m, dict) and set(m) == {"size", "sha256", "chunks"} and type(m["size"]) is int and 0 < m["size"] <= limit
+        and is_digest(m["sha256"]) and isinstance(m["chunks"], list) and len(m["chunks"]) == -(-m["size"] // CHUNK) and all(map(is_digest, m["chunks"]))
+    )
 
 
 class BlobStore:
@@ -58,10 +34,10 @@ class BlobStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def get(self, digest: str) -> bytes | None:
-        if not HEX.match(digest):
+        try:
+            return (self.root / digest).read_bytes() if is_digest(digest) else None
+        except FileNotFoundError:
             return None
-        path = self.root / digest
-        return path.read_bytes() if path.exists() else None
 
     def put(self, data: bytes) -> str:
         digest = sha(data)
@@ -87,44 +63,39 @@ class BlobStore:
                 path.unlink(missing_ok=True)
 
 
-def fetch(store: BlobStore, manifest: dict, peers: list[str], origin: str) -> dict:
-    """Download missing chunks, peers first and the origin last. Returns source statistics.
+def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = BUDGET) -> dict:
+    """Download missing chunks and return the file's statistics.
 
-    Every chunk is checked against the signed manifest, so a bad peer can waste
-    one request but cannot alter the file. It is dropped after its first bad chunk.
+    ask(source, digest) returns bytes, None if the source does not have the chunk, or
+    raises OSError. Every chunk is checked by its hash, so a bad source can waste one
+    request but cannot alter the file. It is dropped after its first bad chunk.
     """
-    stats = {"peers": 0, "origin": 0, "bad": 0}
-    dropped: set[str] = set()
-    give_up = time.monotonic() + PEER_BUDGET
+    stats, dropped, end = {"chunks": 0, "bad": 0}, set(), time.monotonic() + budget
 
     def one(digest: str):
         if store.get(digest) is not None:
             return
-        for source in random.sample(peers, len(peers)) + [origin]:
-            started = time.monotonic()
-            if source in dropped or source != origin and started > give_up:
+        for source in random.sample(sources, len(sources)):
+            if source in dropped:
                 continue
+            if time.monotonic() > end:
+                break
             try:
-                data = _request(source, digest, ORIGIN_DEADLINE if source == origin else PEER_DEADLINE)
-            except FileNotFoundError:
-                if source != origin and time.monotonic() - started > SLOW:
-                    dropped.add(source)
-                continue  # the peer may simply not have this chunk yet
-            except (OSError, http.client.HTTPException, ValueError):
-                if source != origin:
-                    dropped.add(source)  # unreachable, too slow or not speaking HTTP
+                data = ask(source, digest)
+            except OSError:
+                dropped.add(source)
+                continue
+            if data is None:
                 continue
             if sha(data) != digest:
                 stats["bad"] += 1
-                if source != origin:
-                    dropped.add(source)
+                dropped.add(source)
                 continue
             store.put(data)
-            stats["origin" if source == origin else "peers"] += 1
+            stats["chunks"] += 1
             return
         raise OSError(f"no source has chunk {digest[:12]}")
 
-    order = random.sample(manifest["chunks"], len(manifest["chunks"]))
     with ThreadPoolExecutor(4) as pool:
-        list(pool.map(one, order))
+        list(pool.map(one, random.sample(manifest["chunks"], len(manifest["chunks"]))))
     return stats

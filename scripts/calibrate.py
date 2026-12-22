@@ -9,10 +9,10 @@ import time
 import torch
 
 from vagaatrain import tasks
-from vagaatrain.coordinator import Config
+from vagaatrain.network import Network
 from vagaatrain.engine import Engine
 
-c = Config()
+c = Network()
 e = Engine(c.model, c.revision)
 work = [tasks.generate(f, lv, s) for f in tasks.TRAIN_FAMILIES | tasks.TRANSFER_FAMILIES for lv in range(1, 6) for s in range(6)]
 prompts, seeds = [e.encode(t.prompt) for t in work], list(range(len(work)))

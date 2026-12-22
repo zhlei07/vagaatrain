@@ -1,11 +1,11 @@
 [project]
 name = "vagaatrain"
-version = "0.1.0"
+version = "0.2.0"
 description = "Volunteer-compute swarm that improves open models through verified self-training"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["torch>=2.6", "transformers>=5.0", "peft>=0.15", "safetensors", "numpy", "cryptography>=51", "wasmtime>=51"]
+dependencies = ["torch>=2.6", "transformers>=5.0", "peft>=0.15", "safetensors", "numpy", "cryptography>=51", "wasmtime>=51", "iroh>=2.0,<3", "py_ecc>=8"]
 
 [project.optional-dependencies]
 dev = ["pytest"]

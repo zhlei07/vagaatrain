@@ -1,14 +1,14 @@
 #!/bin/bash
-# One coordinator, two honest nodes and three dishonest ones, all on this machine.
-# Usage: scripts/demo.sh <output directory> [extra coordinator options]
+# A network without a server on this machine: one trainer, one honest node and some cheats.
+# Usage: CHEATS="poison forger" scripts/demo.sh <output directory> <rounds> [network rules]
 set -eu
 cd "$(dirname "$0")/.."
-out=$1; shift; mkdir -p "$out"
+out=$1 rounds=$2; shift 2; mkdir -p "$out"
 py=.venv/bin/python; export PYTHONWARNINGS=ignore PYTHONUNBUFFERED=1
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
-$py -m vagaatrain.cli serve --home "$out/coordinator" "$@" > "$out/coordinator.log" 2>&1 & main=$!
-until [ -s "$out/coordinator/link.txt" ]; do kill -0 $main; sleep 1; done
-link=$(cat "$out/coordinator/link.txt")
-for n in 1 2; do $py -m vagaatrain.cli join "$link" --home "$out/honest$n" --idle-after 0 > "$out/honest$n.log" 2>&1 & done
-for m in poison stale chunks; do $py scripts/cheat_node.py $m "$link" --home "$out/$m" > "$out/$m.log" 2>&1 & done
+$py -m vagaatrain.cli start --local --beacon test --train --idle-after 0 --rounds "$rounds" --home "$out/trainer" "$@" > "$out/trainer.log" 2>&1 & main=$!
+until [ -s "$out/trainer/link.txt" ]; do kill -0 $main; sleep 0.5; done
+link=$(cat "$out/trainer/link.txt")
+$py -m vagaatrain.cli join "$link" --local --idle-after 0 --rounds "$rounds" --home "$out/honest" > "$out/honest.log" 2>&1 &
+for m in ${CHEATS-poison forger}; do $py scripts/cheat_node.py "$m" "$link" --rounds "$rounds" --home "$out/$m" > "$out/$m.log" 2>&1 & done
 wait $main
