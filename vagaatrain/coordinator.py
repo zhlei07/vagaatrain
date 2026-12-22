@@ -1,5 +1,6 @@
 """Coordinator: hands out work, verifies it, trains, and only publishes proven gains."""
 
+import gzip
 import json
 import math
 import queue
@@ -11,7 +12,7 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import CHARTER, PROTOCOL, tasks
+from . import CHARTER, PROTOCOL, benchmark, tasks
 from .blobs import BlobStore
 from .identity import Identity, RequestChecker, seal
 from .worker import unit_seeds
@@ -25,12 +26,12 @@ POSTS_PER_MINUTE = 600  # per address
 
 @dataclass
 class Config:
-    model: str = "Qwen/Qwen2.5-0.5B-Instruct"
-    revision: str = "7ae557604adf67be50417f59c2c2f167def9a775"
+    model: str = "Qwen/Qwen2.5-Coder-0.5B-Instruct"
+    revision: str = "ea3f2471cf1b1f0db85067f1ef93848e38e88c25"
     rank: int = 16
     rounds: int = 3
     units: int = 12  # accepted units needed per round
-    items: int = 16  # tasks per unit
+    items: int = 15  # tasks per unit
     samples: int = 4  # attempts per task
     max_new: int = 256
     temperature: float = 0.8
@@ -68,8 +69,9 @@ def select(samples: list[dict], per_task: int = 2) -> list[dict]:
 
 
 class Coordinator:
-    def __init__(self, home: Path, config: Config, engine):
+    def __init__(self, home: Path, config: Config, engine, sandbox):
         self.home, self.cfg, self.engine = Path(home), config, engine
+        self.sandbox = sandbox
         self.identity = Identity(self.home / "coordinator.key")
         self.check_request = RequestChecker(self.identity.id)
         self.store = BlobStore(self.home / "chunks")
@@ -84,7 +86,7 @@ class Coordinator:
         self.next_unit = 0
         self.state = {
             "run": self.identity.id[:12], "round": 0, "adapter": None, "history": [],
-            "levels": {f: 1 for f in tasks.TRAIN_FAMILIES}, "data": [], "baseline": None,
+            "levels": {f: 1 for f in tasks.TRAIN_FAMILIES}, "data": [], "datasets": [], "baseline": None,
         }
         self.state_path = self.home / "state.json"
         if self.state_path.exists():
@@ -246,10 +248,12 @@ class Coordinator:
         self.log("unit", unit=uid, node=node[:8], ok=ok, match=round(mean, 3), low=low, banned=node in self.banned)
         if not ok:
             return []
+        right = tasks.grade_all([t for t, _ in work], [self.engine.decode(x) for x in completions], self.sandbox)
         out = []
-        for (task, _), prompt, completion, (wrong, _, _) in zip(work, prompts, completions, checks):
-            correct = completion[-1] == self.engine.eos and tasks.grade(self.engine.decode(completion), task.answer)
+        for (task, seed), prompt, completion, (wrong, _, _), good in zip(work, prompts, completions, checks, right):
+            correct = completion[-1] == self.engine.eos and good
             out.append({
+                "unit": uid, "seed": seed, "level": task.level, "text": self.engine.decode(completion),
                 "task": task.prompt, "family": task.family, "node": node, "prompt": prompt, "completion": completion,
                 "correct": correct,
                 # Train only on text we reproduced in full. The tolerance above is for
@@ -269,15 +273,17 @@ class Coordinator:
     def answers(self, exam: list[tasks.Task]) -> list[bool]:
         prompts = [self.engine.encode(t.prompt) for t in exam]
         outs = self.engine.sample(prompts, [0] * len(exam), self.cfg.max_new, 0)
-        return [tasks.grade(self.engine.decode(o), t.answer) for o, t in zip(outs, exam)]
+        return tasks.grade_all(exam, [self.engine.decode(o) for o in outs], self.sandbox)
 
     def final_exam(self) -> dict:
         """Fixed exam. It is only reported and never used for any decision."""
         c, out = self.cfg, {}
         for name, families in (("trained", tasks.TRAIN_FAMILIES), ("transfer", tasks.TRANSFER_FAMILIES)):
-            exam = tasks.exam("final", families, c.final_per_level * (1 if name == "trained" else 3))
+            exam = tasks.exam("final", families, c.final_per_level)
             got = self.answers(exam)
             out[name] = {"score": round(sum(got) / len(got), 4), "n": len(got), "right": got}
+        got = benchmark.humaneval(self.engine, self.sandbox)
+        out["humaneval"] = {"score": round(sum(got) / len(got), 4), "n": len(got), "right": got}
         return out
 
     def adapt(self, samples: list[dict]) -> dict:
@@ -289,6 +295,12 @@ class Coordinator:
             step = (rates[f] > 0.65) - (rates[f] < 0.15)
             self.state["levels"][f] = min(tasks.LEVELS, max(1, self.state["levels"][f] + step))
         return rates
+
+    def publish_data(self, samples: list[dict], trained_on: list[tuple]) -> dict:
+        """Everything needed to recheck the samples and repeat the training."""
+        lines = [{"type": "sample", **x} for x in samples]
+        lines += [{"type": "trained_on", "prompt": p, "completion": c} for p, c in trained_on]
+        return self.store.add(gzip.compress("\n".join(map(json.dumps, lines)).encode(), mtime=0))
 
     def play_round(self):
         c, s = self.cfg, self.state
@@ -302,10 +314,11 @@ class Coordinator:
 
         # Fresh gate questions every round, so repeated selection cannot overfit them.
         gate = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRAIN_FAMILIES, c.gate_per_level)
-        transfer = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRANSFER_FAMILIES, c.gate_per_level * 3)
+        transfer = tasks.exam(f"gate-{s['run']}-{s['round']}", tasks.TRANSFER_FAMILIES, c.gate_per_level)
         hidden = {t.prompt for t in gate + transfer + tasks.exam("final", tasks.TRAIN_FAMILIES, c.final_per_level)}
 
         chosen = select(samples)
+        unit_log = [{"run": s["run"], "round": s["round"], "adapter": s["adapter"]["sha256"], **x} for x in samples]
         s["data"] = [d for d in s["data"] if d["round"] > s["round"] - c.keep_rounds]
         s["data"] += [{"round": s["round"], "task": x["task"], "prompt": x["prompt"], "completion": x["completion"]} for x in chosen]
         usable = [(d["prompt"], d["completion"]) for d in s["data"] if d["task"] not in hidden]
@@ -334,10 +347,10 @@ class Coordinator:
                 "p": round(p, 5),
             }
             if promoted:
-                manifest = self.store.add(challenger)
-                self.store.prune(set(manifest["chunks"]))
-                s["adapter"] = manifest
+                s["adapter"] = self.store.add(challenger)
         record["promoted"] = promoted
+        s["datasets"].append({"round": s["round"], "samples": len(samples), "file": self.publish_data(unit_log, usable)})
+        self.store.prune({x for m in [s["adapter"], *(d["file"] for d in s["datasets"])] for x in m["chunks"]})
         self.log("gate", **{k: v for k, v in record.items() if k not in ("round", "pass_rate", "levels")})
         s["history"].append(record)
         s["round"] += 1
@@ -362,7 +375,7 @@ class Coordinator:
         (self.home / "report.json").write_text(json.dumps(report, indent=2))
         (self.home / "adapter.safetensors").write_bytes(self.store.assemble(self.state["adapter"]))
         self.publish("finished")
-        self.log("finished", trained=report["trained"], transfer=report["transfer"])
+        self.log("finished", trained=report["trained"], transfer=report["transfer"], humaneval=report["humaneval"])
         return report
 
 
@@ -383,6 +396,8 @@ def serve(coordinator: Coordinator, host: str, port: int) -> ThreadingHTTPServer
         def do_GET(self):
             if self.path == "/job":
                 return self.json(coordinator.sealed) if coordinator.sealed else self.json({"error": "starting"}, 503)
+            if self.path == "/data":
+                return self.json(seal(coordinator.identity, {"datasets": coordinator.state["datasets"]}))
             if self.path == "/status":
                 return self.json(coordinator.status())
             if self.path.startswith("/chunk/"):

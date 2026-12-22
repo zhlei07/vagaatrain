@@ -79,6 +79,14 @@ class Worker:
             raise SystemExit("this network follows a different charter; refusing to work for it")
         return job
 
+    def download_data(self, out: Path):
+        """Save every published dataset, checked against the coordinator's signature."""
+        out.mkdir(parents=True, exist_ok=True)
+        for d in unseal(self.coordinator, self.call("/data"))["datasets"]:
+            fetch(self.store, d["file"], [], self.url)
+            (out / f"round-{int(d['round']):04}.jsonl.gz").write_bytes(self.store.assemble(d["file"]))
+            print(f"round {d['round']}: {d['samples']} samples")
+
     def prepare(self, job: dict):
         if self.engine is None:
             from .engine import Engine

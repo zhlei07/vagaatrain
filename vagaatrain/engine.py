@@ -141,6 +141,7 @@ class Engine:
                     cache.batch_select_indices(keep)
                     ids, pos, mask, seed_t, done = ids[keep], pos[keep], mask[keep], seed_t[keep], done[keep]
         flush()
+        self.release()
         return [r[: r.index(self.eos) + 1] if self.eos in r else r for r in rows]
 
     def _hidden(self, prompts, completions):
@@ -183,7 +184,34 @@ class Engine:
                 i += len(x)
         return out
 
+    def release(self):
+        """Give cached memory back, because other programs share this machine."""
+        if self.device == "mps":
+            torch.mps.empty_cache()
+        elif self.device == "cuda":
+            torch.cuda.empty_cache()
+
     # ---- training ---------------------------------------------------------
+    def _backward(self, part, micro: int = 4) -> float:
+        """Accumulate gradients in small pieces.
+
+        Logits for every token at once would need several GB (tokens x 150,000 words).
+        """
+        total, count = 0.0, sum(len(c) for _, c in part)
+        for s in range(0, len(part), micro):
+            completions = [c for _, c in part[s : s + micro]]
+            hidden, _, _ = self._hidden([p for p, _ in part[s : s + micro]], completions)
+            target = torch.tensor([t for c in completions for t in c], device=self.device)
+            grad = torch.empty_like(hidden)
+            for i in range(0, len(target), 256):
+                h = hidden[i : i + 256].detach().requires_grad_()
+                loss = torch.nn.functional.cross_entropy(h.float() @ self.head.T, target[i : i + 256], reduction="sum") / count
+                loss.backward()
+                grad[i : i + 256] = h.grad
+                total += loss.item()
+            hidden.backward(grad)
+        return total
+
     def train(self, samples: list[tuple[list[int], list[int]]], lr: float, epochs: int, batch: int, seed: int) -> list[float]:
         params = [p for p in self.peft.parameters() if p.requires_grad]
         opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.0)
@@ -193,18 +221,14 @@ class Engine:
         for _ in range(epochs):
             order = rng.sample(samples, len(samples))
             for s in range(0, len(order), batch):
-                part = order[s : s + batch]
-                completions = [c for _, c in part]
-                hidden, _, _ = self._hidden([p for p, _ in part], completions)
-                target = torch.tensor([t for c in completions for t in c], device=self.device)
-                loss = torch.nn.functional.cross_entropy(hidden.float() @ self.head.T, target)
+                loss = self._backward(order[s : s + batch])
                 scale = min(1.0, (len(losses) + 1) / 5) * (1 - len(losses) / total)
                 for g in opt.param_groups:
                     g["lr"] = lr * scale
-                loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
-                losses.append(loss.item())
+                losses.append(loss)
         self.peft.eval()
+        self.release()
         return losses

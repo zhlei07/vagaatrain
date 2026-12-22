@@ -48,6 +48,11 @@ def run():
         else:
             m.add_argument("--out", type=Path, required=True)
 
+    d = sub.add_parser("data", help="download all training data of a run")
+    d.add_argument("link")
+    d.add_argument("--home", type=Path, default=Path.home() / ".vagaatrain")
+    d.add_argument("--out", type=Path, required=True)
+
     t = sub.add_parser("status", help="show a run")
     t.add_argument("link")
     a = parser.parse_args()
@@ -55,11 +60,12 @@ def run():
     if a.command == "serve":
         from .coordinator import Coordinator, serve
         from .engine import Engine
+        from .sandbox import Sandbox
 
         config = Config(**{f.name: getattr(a, f.name) for f in fields(Config)})
         a.home.mkdir(parents=True, exist_ok=True)
         engine = Engine(config.model, config.revision, a.device, config.rank)
-        coordinator = Coordinator(a.home, config, engine)
+        coordinator = Coordinator(a.home, config, engine, Sandbox())
         server = serve(coordinator, a.host, a.port)
         link = f"vagaatrain://{a.public or f'{a.host}:{server.server_port}'}/{coordinator.identity.id}"
         (a.home / "link.txt").write_text(link)
@@ -75,6 +81,10 @@ def run():
             Worker(a.link, a.home, None if a.no_share else a.share_host, a.idle_after, a.batch, a.device).run()
         except KeyboardInterrupt:
             pass
+    elif a.command == "data":
+        from .worker import Worker
+
+        Worker(a.link, a.home, share_host=None).download_data(a.out)
     elif a.command == "chat":
         from .chat import chat
 

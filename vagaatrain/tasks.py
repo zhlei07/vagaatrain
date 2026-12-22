@@ -1,13 +1,15 @@
-"""Procedural tasks with exact answers.
+"""Tasks and exams. Coding is the main subject.
 
-A task is a pure function of (family, level, seed). Nobody can choose easy tasks,
-the supply never runs out, and grading never runs code written by a model.
+A task is a pure function of (family, level, seed), so nobody can choose easy tasks and
+the supply never runs out. Coding answers are run in the sandbox on hidden inputs.
 """
 
 import hashlib
 import random
 import re
 from dataclasses import dataclass
+
+from . import coding
 
 LEVELS = 5
 NUMBER = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?")
@@ -37,19 +39,6 @@ def _chain(r: random.Random, level: int):
         value = {"add": value + n, "subtract": value - n, "multiply": value * n}[op]
         text.append({"add": f"Add {n}.", "subtract": f"Subtract {n}.", "multiply": f"Multiply by {n}."}[op])
     return " ".join(text) + " What is the result?", value
-
-
-def _lists(r: random.Random, level: int):
-    xs = [r.randint(1, 9 + 5 * level) for _ in range(level + 3)]
-    limit = r.randint(4, 6 + 3 * level)
-    kind = r.choice(["sum_gt", "count_even", "max_min", "sum_odd"])
-    question, value = {
-        "sum_gt": (f"What is the sum of the numbers greater than {limit}?", sum(x for x in xs if x > limit)),
-        "count_even": ("How many of the numbers are even?", sum(x % 2 == 0 for x in xs)),
-        "max_min": ("What is the largest number minus the smallest number?", max(xs) - min(xs)),
-        "sum_odd": ("What is the sum of the odd numbers?", sum(x for x in xs if x % 2)),
-    }[kind]
-    return f"Consider the list {xs}. {question}", value
 
 
 def _program(r: random.Random, level: int):
@@ -83,15 +72,26 @@ def _shop(r: random.Random, level: int):
     return f"Sam buys {', '.join(lines)}, and pays with ${paid}. How many dollars of change does Sam get?", paid - total
 
 
-TRAIN_FAMILIES = {"chain": _chain, "lists": _lists, "program": _program}
-# Never used for training. It shows whether gains transfer or are only drill.
-TRANSFER_FAMILIES = {"shop": _shop}
+TRAIN_FAMILIES = {**coding.FAMILIES, "trace": _program}
+# Never used for training. They show whether gains transfer or are only drill.
+TRANSFER_FAMILIES = {**coding.TRANSFER, "chain": _chain, "shop": _shop}
 _ALL = TRAIN_FAMILIES | TRANSFER_FAMILIES
+_NUMBER_ANSWER = {"trace", "chain", "shop"}
 
 
 def generate(family: str, level: int, seed: int) -> Task:
     question, answer = _ALL[family](random.Random(f"{family}|{level}|{seed}"), level)
-    return Task(family, level, question + SUFFIX, str(answer))
+    return Task(family, level, question + (SUFFIX if family in _NUMBER_ANSWER else ""), str(answer))
+
+
+def grade_all(tasks: list[Task], texts: list[str], sandbox) -> list[bool]:
+    def one(pair):
+        task, text = pair
+        if task.family in _NUMBER_ANSWER:
+            return grade(text, task.answer)
+        return coding.passes(sandbox, text, task.answer)
+
+    return sandbox.map(one, list(zip(tasks, texts)))
 
 
 def grade(text: str, answer: str) -> bool:

@@ -22,7 +22,7 @@ The goal is **full decentralisation**, with no person, company or server able to
 4. **Publish only proven gains.** Each round, the old and new models take the same fresh exam. The new one is released only if it is significantly better.
 5. **Coding is the main track.** Code can be checked automatically, and improving a training method is itself coding.
 
-One task family is never trained on. It shows whether gains transfer or are only drill.
+The exams are mostly coding: writing functions, repairing bugs, inferring a rule from examples and tracing programs, all generated at random and graded on hidden inputs. Some families are never trained on, which shows whether gains transfer or are only drill. HumanEval is reported as an outside yardstick.
 
 ## Early measurements
 
@@ -47,7 +47,7 @@ A unit below 0.9 is rejected, and two rejections ban the node. **Whether the mod
 ## Promises to volunteers
 
 - By default a node works only after 5 minutes without input, and on mains power (battery detection is macOS only for now). It checks between units, so a unit in progress is finished first.
-- A node never runs code written by a model and never accepts programs from the coordinator.
+- A node never runs code written by a model and never accepts programs from the coordinator. Model code runs only on the grading machine, inside a WebAssembly sandbox.
 - Weights are safetensors only and must match hashes signed by the coordinator.
 
 ## Try it
@@ -70,7 +70,7 @@ What exists today is bounded self-improvement: the model trains on its own verif
 ## Known gaps
 
 - The coordinator is a single point of control.
-- The charter requires public training data, but samples are still kept only by the coordinator.
+- Training data is public (`vagaatrain data`), but only the coordinator stores it for now.
 - There is no Sybil resistance: a banned person can return with a new identity.
 - Traffic is signed but not encrypted, and peers see each other's IP addresses.
 - There is no NAT traversal.

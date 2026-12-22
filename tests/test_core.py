@@ -1,5 +1,6 @@
 """Fast tests. None of these load a language model."""
 
+import gzip
 import json
 import socket
 import threading
@@ -31,7 +32,7 @@ class FakeEngine:
 
 @pytest.fixture
 def coordinator(tmp_path):
-    c = Coordinator(tmp_path / "c", Config(units=2, items=2, samples=1), FakeEngine())
+    c = Coordinator(tmp_path / "c", Config(units=2, items=2, samples=1), FakeEngine(), sandbox=None)
     c.state["adapter"] = c.store.add(b"weights")
     c.publish("sampling")
     server = serve(c, "127.0.0.1", 0)
@@ -145,7 +146,7 @@ def test_tasks_are_deterministic_and_programs_are_right():
         for level in range(1, tasks.LEVELS + 1):
             assert tasks.generate(family, level, 7) == tasks.generate(family, level, 7)
     for seed in range(100):  # our own generated programs, so running them is safe
-        t = tasks.generate("program", 1 + seed % 5, seed)
+        t = tasks.generate("trace", 1 + seed % 5, seed)
         out = []
         exec(t.prompt.split("```python\n")[1].split("```")[0], {"print": out.append, "range": range})
         assert str(out[0]) == t.answer
@@ -282,7 +283,7 @@ def test_only_fully_reproduced_text_is_trained_on(coordinator, monkeypatch):
             return "5"
 
     coordinator.engine = Engine()
-    monkeypatch.setattr("vagaatrain.coordinator.tasks.grade", lambda *_: True)
+    monkeypatch.setattr("vagaatrain.coordinator.tasks.grade_all", lambda t, *_: [True] * len(t))
     unit = coordinator.lease("n", 0, "ip")
     got = coordinator.judge(unit["id"], [[5, 99], [5, 99]])
     assert [(s["correct"], s["trainable"]) for s in got] == [(True, True), (True, False)]
@@ -329,3 +330,12 @@ def test_nodes_refuse_a_network_with_another_charter(coordinator, tmp_path, monk
     coordinator.publish("sampling")
     with pytest.raises(SystemExit, match="different charter"):
         Worker(f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}", tmp_path / "n", None).run()
+
+
+def test_training_data_is_public(coordinator, tmp_path):
+    manifest = coordinator.publish_data([{"text": "hello"}], [([1], [2])])
+    coordinator.state["datasets"].append({"round": 0, "samples": 1, "file": manifest})
+    link = f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}"
+    Worker(link, tmp_path / "n", None).download_data(tmp_path / "out")
+    lines = gzip.decompress((tmp_path / "out/round-0000.jsonl.gz").read_bytes()).decode().splitlines()
+    assert [json.loads(x)["type"] for x in lines] == ["sample", "trained_on"]

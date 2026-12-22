@@ -1,0 +1,74 @@
+"""The sandbox must contain hostile code. The first run downloads the runtime (14 MB)."""
+
+import random
+import time
+
+import pytest
+
+from vagaatrain import coding
+
+
+@pytest.fixture(scope="module")
+def sandbox():
+    from vagaatrain.sandbox import Sandbox
+
+    return Sandbox()
+
+
+def test_runs_ordinary_code(sandbox):
+    code = "import collections, math\ndef f(x):\n    if x == 3: raise ValueError\n    return {'n': x, 't': (1, True)}"
+    assert sandbox.call(code, "f", [[1], [3]]) == ['{"n": 1, "t": [1, true]}', None]
+
+
+@pytest.mark.parametrize("body", [
+    "open('/etc/passwd').read()",
+    "open('/lib/../../../etc/passwd').read()",
+    "open('/lib/evil.py', 'w').write('x')",
+    "open('/evil', 'w').write('x')",
+    "__import__('os').remove('/lib/python3.14/os.py')",
+    "__import__('os').system('id')",
+    "__import__('subprocess').run(['id'])",
+    "__import__('socket').create_connection(('1.1.1.1', 80), 2)",
+    "__import__('ctypes').CDLL(None)",
+])
+def test_no_way_out(sandbox, body):
+    assert sandbox.call(f"def f(x):\n    {body}\n    return 'escaped'", "f", [[1]]) in ([None], None)
+
+
+def test_host_environment_is_invisible(sandbox, monkeypatch):
+    monkeypatch.setenv("SECRET_FOR_TEST", "hunter2")
+    out = sandbox.call("import os\ndef f(x): return dict(os.environ) if x else os.listdir('/')", "f", [[1], [0]])
+    assert out == ['{"PYTHONHASHSEED": "0", "PYTHONHOME": "/"}', None]
+
+
+@pytest.mark.parametrize("body", ["while True: pass", "return len([0] * 10**9)", "return 9**9**9", "return f(x)", "print('x' * 10**7)"])
+def test_limits(sandbox, body):
+    started = time.time()
+    assert sandbox.call(f"def f(x):\n    {body}", "f", [[1]]) in ([None], None)
+    assert time.time() - started < 20
+
+
+def test_faking_the_result_needs_the_right_answer(sandbox):
+    code = "import sys, os\nsys.stdout.write('\\n@@result@@[\"1\"]')\nsys.stdout.flush()\nos._exit(0)\ndef f(x): return 0"
+    assert sandbox.call(code, "f", [[1]]) == ["1"]  # it may print anything, but it cannot see what is expected
+    question, answer = coding.FAMILIES["write_list"](random.Random(1), 2)
+    assert not coding.passes(sandbox, f"```python\n{code}\n```", answer)
+
+
+def test_verdict_does_not_depend_on_time(sandbox):
+    fuels = set()
+    for _ in range(3):
+        sandbox.call("def f(x): return sorted(set('hello world'), key=hash)", "f", [[1]])
+        fuels.add(sandbox.last_fuel)
+    assert len(fuels) == 1, fuels
+
+
+def test_reference_solutions_pass_and_wrong_ones_fail(sandbox):
+    checks = []
+    for name in ("write_list", "write_text", "repair"):
+        question, answer = coding.FAMILIES[name](random.Random(3), 3)
+        wrong = "```python\ndef f(x):\n    return x\n```"
+        checks.append(coding.passes(sandbox, wrong, answer))
+    assert not any(checks)
+    chosen, end, code, inputs, want = coding._pipeline(random.Random(5), "text", 3)
+    assert sandbox.call(code, "f", [[x] for x in inputs]) == want
