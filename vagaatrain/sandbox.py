@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -16,9 +17,10 @@ from pathlib import Path
 
 URL = "https://github.com/brettcannon/cpython-wasi-build/releases/download/v3.14.11/python-3.14.11-wasi_sdk-24.zip"
 SHA256 = "b14b2a33a64ab8b48cc21ab0fcc87d6164de8b60edb174d75a031ccea5112a81"
-FUEL = 4_000_000_000  # instructions, including about 1 billion or less to start Python
+FUEL = 2_500_000_000  # instructions; starting Python and reading the job takes about 1 billion
 MEMORY = 128 << 20
 OUTPUT = 1 << 16
+WALL_SECONDS = 30  # backstop for code that burns time but no instructions; honest code never gets near it
 HOST_CALLS = 10_000  # calls out of the sandbox cost real time but almost no instructions
 MARK = "\n@@result@@"
 
@@ -67,6 +69,7 @@ class Sandbox:
         self.w, self.root = wasmtime, runtime_dir()
         config = wasmtime.Config()
         config.consume_fuel = True
+        config.epoch_interruption = True
         config.cranelift_nan_canonicalization = True
         config.cache = True
         self.engine = wasmtime.Engine(config)
@@ -77,6 +80,12 @@ class Sandbox:
         self.pool = ThreadPoolExecutor(workers or max(1, (os.cpu_count() or 2) // 2))
         self.lock = threading.Lock()
         self.current = threading.local()
+        threading.Thread(target=self._tick, daemon=True).start()
+
+    def _tick(self):
+        while True:
+            time.sleep(1)
+            self.engine.increment_epoch()
 
     def _replace_host_calls(self):
         """Waiting costs no instructions, so it would escape the limit: refuse it.
@@ -97,7 +106,7 @@ class Sandbox:
 
         def clock(caller, _id, _precision, pointer):
             count()
-            caller["memory"].write(caller, (1_700_000_000 * 10**9).to_bytes(8, "little"), pointer)
+            caller["memory"].write(caller, (1_700_000_000 * 10**9).to_bytes(8, "little"), pointer & 0xFFFFFFFF)
             return 0
 
         def randomness(caller, pointer, length):
@@ -144,6 +153,7 @@ class Sandbox:
         store = w.Store(self.engine)
         store.set_limits(memory_size=MEMORY)
         store.set_fuel(fuel)
+        store.set_epoch_deadline(WALL_SECONDS)
         store.set_wasi(wasi)
         try:
             with self.lock:
@@ -152,7 +162,7 @@ class Sandbox:
         except w.ExitTrap as e:
             if e.code:
                 return None
-        except (w.Trap, w.WasmtimeError, TooManyHostCalls):
+        except Exception:  # a trap, a limit, or a host call given a bad pointer: the run failed
             return None
         finally:
             self.last_fuel = fuel - store.get_fuel()

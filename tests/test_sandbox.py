@@ -91,3 +91,38 @@ def test_clock_and_random_numbers_are_the_same_for_everybody(sandbox):
     code = "import random, time, os\ndef f(x): return [random.random(), time.time(), os.urandom(4).hex(), hash('a')]"
     first, second = (sandbox.call(code, "f", [[1]]) for _ in range(2))
     assert first == second and first[0] is not None
+
+
+def test_wall_clock_backstop(sandbox, monkeypatch):
+    monkeypatch.setattr("vagaatrain.sandbox.WALL_SECONDS", 2)
+    started = time.time()
+    assert sandbox.run("while True: pass", fuel=10**17) is None
+    assert time.time() - started < 5
+
+
+@pytest.mark.parametrize("call", ["__import__('os').stat('/lib')", "__import__('os').write(1, b'')", "__import__('os').write(2, b'x' * 9999)"])
+def test_cheap_host_calls_cannot_run_forever(sandbox, call):
+    started = time.time()
+    sandbox.call(f"def f(x):\n    while True: {call}", "f", [[1]])
+    assert time.time() - started < 20
+
+
+def test_host_calls_survive_bad_pointers(sandbox):
+    """Call the replaced functions directly with addresses outside the memory."""
+    w = sandbox.w
+    store = w.Store(sandbox.engine)
+    store.set_fuel(10**9)
+    store.set_epoch_deadline(60)
+    store.set_wasi(w.WasiConfig())
+    sandbox.current.calls = 0
+    module = w.Module(sandbox.engine, """(module
+        (import "wasi_snapshot_preview1" "clock_time_get" (func $c (param i32 i64 i32) (result i32)))
+        (import "wasi_snapshot_preview1" "random_get" (func $r (param i32 i32) (result i32)))
+        (memory (export "memory") 1)
+        (func (export "clock") (drop (call $c (i32.const 0) (i64.const 0) (i32.const -4))))
+        (func (export "random") (drop (call $r (i32.const -4) (i32.const 8)))))""")
+    exports = sandbox.linker.instantiate(store, module).exports(store)
+    for name in ("clock", "random"):
+        with pytest.raises(Exception):  # which Sandbox.run turns into a failed run
+            exports[name](store)
+    assert sandbox.run("print(1)") == "1\n"

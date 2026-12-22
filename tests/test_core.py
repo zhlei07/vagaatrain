@@ -209,9 +209,12 @@ def test_lease_and_submit_rules(coordinator, tmp_path):
     good = {"round": 0, "unit": unit["id"], "completions": [[1, 99], [2, 99]]}
     assert post(coordinator, b, "/submit", good)["result"] == "not your unit"
     for bad in ([[1]], [[1], []], [[1], [100]], [[1], [99, 1]], [[99], [1]], [[1], [-1]], [[1], [True]], [[1], ["x"]], "no", [[1], [1] * 999]):
+        coordinator.strikes.clear()
+        coordinator.units[unit["id"]] |= {"state": "leased", "missed": set()}
         with pytest.raises(urllib.error.HTTPError) as e:
             post(coordinator, a, "/submit", good | {"completions": bad})
         assert e.value.code == 400
+    coordinator.units[unit["id"]] |= {"state": "leased", "missed": set()}
     assert post(coordinator, a, "/submit", good)["result"] == "queued"
     assert post(coordinator, a, "/submit", good)["result"] == "not your unit"  # no replay
 
@@ -339,3 +342,12 @@ def test_training_data_is_public(coordinator, tmp_path):
     Worker(link, tmp_path / "n", None).download_data(tmp_path / "out")
     lines = gzip.decompress((tmp_path / "out/round-0000.jsonl.gz").read_bytes()).decode().splitlines()
     assert [json.loads(x)["type"] for x in lines] == ["sample", "trained_on"]
+
+
+def test_malformed_work_leads_to_a_ban(coordinator, tmp_path):
+    a = Identity(tmp_path / "a")
+    for _ in range(2):
+        unit = post(coordinator, a, "/lease", {"round": 0})["unit"]
+        with pytest.raises(urllib.error.HTTPError):
+            post(coordinator, a, "/submit", {"round": 0, "unit": unit["id"], "completions": []})
+    assert a.id in coordinator.banned

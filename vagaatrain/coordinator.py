@@ -116,6 +116,12 @@ class Coordinator:
         with self.lock:
             self.phase, self.sealed = phase, sealed
 
+    def strike(self, node: str):
+        """Call with the lock held."""
+        self.strikes[node] += 1
+        if self.strikes[node] >= self.cfg.strikes:
+            self.banned.add(node)
+
     # ---- called from HTTP threads -------------------------------------------
     def new_unit(self) -> dict:
         families = list(tasks.TRAIN_FAMILIES)
@@ -182,7 +188,10 @@ class Coordinator:
                 and all(type(t) is int and 0 <= t < self.engine.vocab for t in c)
                 for c in completions
             )
-            if not valid:
+            if not valid:  # our own nodes never send this, so it counts like a failed check
+                self.strike(node)
+                u["state"] = "expired"
+                u["missed"].add(node)
                 return "malformed"
             u["state"] = "submitted"
         self.inbox.put((data["unit"], completions))
@@ -242,9 +251,7 @@ class Coordinator:
             if ok:
                 self.credits[node] += sum(map(len, completions))
             else:
-                self.strikes[node] += 1
-                if self.strikes[node] >= c.strikes:
-                    self.banned.add(node)
+                self.strike(node)
         self.log("unit", unit=uid, node=node[:8], ok=ok, match=round(mean, 3), low=low, banned=node in self.banned)
         if not ok:
             return []
