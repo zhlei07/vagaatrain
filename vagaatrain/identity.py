@@ -159,43 +159,46 @@ class RecordBook:
     def add(self, raw: str, now: float | None = None) -> str:
         """Returns "new", "known", "late", "early" (ask again when the exam begins) or "bad"."""
         number, beacon = self.number, self.beacon
-        # The same work is good for many statements about one place, so a second one must cost us
-        # next to nothing. It is refused whether it is valid or not.
-        if self.taken(raw):
-            return "known"
+        now = now or time.time()
+        # The same work is good for many statements about one place, so whatever we do not need
+        # must cost next to nothing: first ask if there is a place for it, then if it is genuine.
+        try:
+            r = json.loads(json.loads(raw)["text"]) if len(raw) <= MAX_RECORD else {}
+            refusal = self._refusal(fingerprint(r["key"]), r["kind"], r["index"], number, now)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return "bad"
+        if refusal:
+            return refusal
         r = read_record(raw, self.network, number, beacon)
         if r is None:
             return "bad"
-        now = now or time.time()
-        n = self.network
-        due = {"unit": n.sampling_ends(number), "candidate": n.exam_begins(number), "answers": n.answers_due(number)}[r["kind"]]
-        # A candidate that arrives after the questions are out may have been trained on them.
-        if now >= due:
-            return "late"
-        slot = (r["node"], r["kind"], r["index"])
         with self.lock:
-            if slot in self.slots or number != self.number:
-                return "known"
-            if r["kind"] == "answers":
-                if now < n.exam_begins(number):
-                    return "early"
-                # Only those who handed in a candidate, which costs more work, may use room for
-                # answers. No candidate is accepted any more, so there is no point in waiting.
-                if (r["node"], "candidate", 0) not in self.slots:
-                    return "late"
-            if self.count[r["kind"]] >= self.ROOM[r["kind"]] + (self.KNOWN_ROOM if self.known(r["node"]) else 0):
-                return "late"
+            refusal = self._refusal(r["node"], r["kind"], r["index"], number, now)  # another thread may have been faster
+            if refusal:
+                return refusal
             self.count[r["kind"]] += 1
-            self.slots.add(slot)
+            self.slots.add((r["node"], r["kind"], r["index"]))
             self.items[r["id"]] = r
         return "new"
 
-    def taken(self, raw: str) -> bool:
-        try:
-            r = json.loads(json.loads(raw)["text"]) if len(raw) <= MAX_RECORD else {}
-            return (fingerprint(r["key"]), r["kind"], r["index"]) in self.slots
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            return False
+    def _refusal(self, node: str, kind: str, index: int, number: int, now: float) -> str | None:
+        n = self.network
+        due = {"unit": n.sampling_ends(number), "candidate": n.exam_begins(number), "answers": n.answers_due(number)}[kind]
+        # A candidate that arrives after the questions are out may have been trained on them.
+        if now >= due:
+            return "late"
+        if (node, kind, index) in self.slots or number != self.number:
+            return "known"
+        if kind == "answers":
+            if now < n.exam_begins(number):
+                return "early"
+            # Only those who handed in a candidate, which costs more work, may use room for
+            # answers. No candidate is accepted any more, so there is no point in waiting.
+            if (node, "candidate", 0) not in self.slots:
+                return "late"
+        if self.count[kind] >= self.ROOM[kind] + (self.KNOWN_ROOM if self.known(node) else 0):
+            return "late"
+        return None
 
     def ids(self) -> list[str]:
         with self.lock:

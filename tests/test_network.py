@@ -532,3 +532,18 @@ def test_a_slow_trainer_still_hands_in_its_own_answers(alone, monkeypatch):
     alone.sit_exam()
     assert handed[0]["new"] and handed[0]["old"] is None
     monkeypatch.undo()
+
+
+def test_refusing_a_record_costs_nothing(alone, monkeypatch):
+    n, book, me = alone.network, alone.book, alone.identity
+    record = lambda kind, x: make_record(me, n, 0, "seed", kind, 0, {"x": x})
+    monkeypatch.setattr(identity, "verify", lambda *_: pytest.fail("expensive"))
+    for x in range(3):
+        assert book.add(record("answers", x)) == "early"
+        assert book.add(record("answers", x), n.exam_begins(0)) == "late"  # no candidate
+        assert book.add(record("unit", x), n.sampling_ends(0)) == "late"
+        assert book.add(record("candidate", x), n.exam_begins(0)) == "late"
+    monkeypatch.setitem(RecordBook.ROOM, "unit", 0)
+    assert book.add(record("unit", 0)) == "late"
+    for junk in ("", "[]", "{}", '{"text": "{}"}', "[" * 9000, json.dumps({"text": json.dumps({"key": me.public, "kind": [], "index": 0})})):
+        assert book.add(junk) == "bad"
