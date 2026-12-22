@@ -60,6 +60,7 @@ class Node:
         self.rejected = set()
         self.number = -1
         self.failed_strangers, self.unit_seconds = 0, 0.0
+        self.looked, self.skipped = True, 0  # whether we looked for better models this round
         self.net = Net(network.id, self.home / "transport.key", self.answer, mode, relays)
         for address in [*peers, *self.state["peers"]]:
             self.learn(address)
@@ -196,7 +197,7 @@ class Node:
             self.learn(author)
         first = [author] if author in self.peers else []
         sources = first + [p for p in self.some_peers(12) if p != author]
-        fetch(self.store, manifest, sources, lambda peer, digest: self.net.ask(peer, "chunk", digest, 60), max(5, budget))
+        fetch(self.store, manifest, sources, lambda peer, digest: self.net.ask(peer, "chunk", digest, min(60, max(5, budget))), max(5, budget))
         return self.store.assemble(manifest)
 
     # ---- models -------------------------------------------------------------------
@@ -378,13 +379,16 @@ class Node:
         # shape an identity or a candidate to be first.
         lot = self.beacon.at(n.exam_begins(self.number))
         entries.sort(key=lambda r: (-self.credits[r["node"]], tasks.derive("order", lot, r["node"])))
-        old, contenders, bodies, authors = None, {}, {}, {}
+        old, contenders, bodies, authors, wasted = None, {}, {}, {}, 0.0
         limit = len(exam.questions) * n.max_new * 16 + 1000
         for r in entries[: 4 * MAX_CONTENDERS]:
             sheet, who = sheets[r["node"]], r["node"]
             body = sheet.get("offer")
             left = end - time.time()
-            patience = min(left / 4, n.exam_seconds / 10)
+            patience = min(left / 4, n.exam_seconds / 10 - wasted)
+            if patience <= 0:
+                break  # strangers with missing files have used up the time we are willing to wait
+            started = time.time()
             if len(contenders) >= MAX_CONTENDERS or left < n.exam_seconds / 20:  # only valid ones count
                 break
             try:
@@ -409,6 +413,7 @@ class Node:
                     self.load(self.state["champion"])
                     old = self.result(data["old"], own, None)  # the yardstick for every candidate
             except OSError:
+                wasted += time.time() - started
                 self.log("candidate", node=who[:8], ok=False, why="unavailable")
             except Exception as e:
                 self.strikes[who] += 1
@@ -503,9 +508,13 @@ class Node:
             seed = self.beacon.at(n.begins(number))
             if seed is None:
                 return False
+            self.skipped = 0 if self.looked else self.skipped + 1
             self.open_round(number, seed)
-            if self.state["champion"] is None:
-                self.catch_up()  # a new node should not begin with the original model if it can avoid it
+            # A new node should not begin with the original model if it can avoid it. Others look
+            # around when they have time, but strangers must not be able to keep them busy forever.
+            if self.state["champion"] is None or self.skipped >= 3:
+                self.looked = True
+                self.catch_up()
             return True
         if now < n.sampling_ends(number):
             if self.train and (r := self.next_unit()):

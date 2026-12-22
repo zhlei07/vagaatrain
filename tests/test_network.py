@@ -394,3 +394,35 @@ def test_models_we_left_behind_are_not_tested_again(alone, monkeypatch):
     monkeypatch.setattr(alone, "test_head", lambda *_: pytest.fail("wasted work"))
     alone.heads = {"p": old}
     alone.catch_up()
+
+
+def test_a_busy_node_still_looks_for_better_models(alone, monkeypatch):
+    looks, clock = [], [0]
+    monkeypatch.setattr(alone, "catch_up", lambda: looks.append(clock[0]))
+    monkeypatch.setattr(type(alone.network), "round_at", lambda self, now: clock[0])
+    alone.state["champion"] = model(alone.store, 50)["model"]
+    alone.looked = True
+    for clock[0] in range(1, 9):  # it never has time left at the end of a round
+        alone.step()
+    assert looks == [4, 8]  # after three rounds without a look
+
+
+def test_missing_files_cannot_use_up_the_exam(alone, monkeypatch, tmp_path):
+    monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
+    clock, tried = [alone.network.answers_due(0) + 1.0], []
+    monkeypatch.setattr(node.time, "time", lambda: clock[0])
+
+    def download(manifest, author=None, budget=0):
+        tried.append(budget)
+        clock[0] += budget
+        raise OSError
+
+    monkeypatch.setattr(alone, "download", download)
+    offer = {"model": model(alone.store, 90)["model"], "parent": node.BASE, "levels": {}}
+    for i in range(12):
+        who, book = Identity(tmp_path / f"m{i}"), alone.book
+        for kind, body in (("candidate", {"commit": identity.commitment(who.id, "s", offer)}), ("answers", {"file": alone.store.add(b"x"), "offer": offer, "salt": "s"})):
+            r = read_record(make_record(who, alone.network, 0, "seed", kind, 0, body), alone.network, 0, "seed")
+            book.items[r["id"]] = r
+    alone.choose()
+    assert tried and sum(tried) <= alone.network.exam_seconds / 10 + 1
