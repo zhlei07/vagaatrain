@@ -31,7 +31,7 @@ class Config:
     rank: int = 16
     rounds: int = 3
     units: int = 12  # accepted units needed per round
-    items: int = 15  # tasks per unit
+    items: int = 16  # tasks per unit
     samples: int = 4  # attempts per task
     max_new: int = 256
     temperature: float = 0.8

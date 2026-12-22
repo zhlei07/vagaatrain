@@ -41,7 +41,9 @@ def test_host_environment_is_invisible(sandbox, monkeypatch):
     assert out == ['{"PYTHONHASHSEED": "0", "PYTHONHOME": "/"}', None]
 
 
-@pytest.mark.parametrize("body", ["while True: pass", "return len([0] * 10**9)", "return 9**9**9", "return f(x)", "print('x' * 10**7)"])
+@pytest.mark.parametrize("body", ["while True: pass", "return len([0] * 10**9)", "return 9**9**9", "return f(x)", "print('x' * 10**7)",
+    "import time; time.sleep(10**9)", "import select; select.select([], [], [], 10**9)", "input()", "import sys; sys.stdin.read(); while_ = 1 / 0",
+    "import threading; threading.Event().wait(10**9)", "import time\n    while time.time() < 2e9: pass"])
 def test_limits(sandbox, body):
     started = time.time()
     assert sandbox.call(f"def f(x):\n    {body}", "f", [[1]]) in ([None], None)
@@ -83,3 +85,9 @@ def test_odd_output_is_only_a_wrong_answer(sandbox, output):
 def test_odd_source_is_only_a_wrong_answer(sandbox):
     assert sandbox.run("print(1)\0") is None and sandbox.run("print('\ud800')") is None
     assert sandbox.call("def f(x): return '\0'\0", "f", [[1]]) is None
+
+
+def test_clock_and_random_numbers_are_the_same_for_everybody(sandbox):
+    code = "import random, time, os\ndef f(x): return [random.random(), time.time(), os.urandom(4).hex(), hash('a')]"
+    first, second = (sandbox.call(code, "f", [[1]]) for _ in range(2))
+    assert first == second and first[0] is not None

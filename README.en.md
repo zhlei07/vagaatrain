@@ -22,7 +22,7 @@ The goal is **full decentralisation**, with no person, company or server able to
 4. **Publish only proven gains.** Each round, the old and new models take the same fresh exam. The new one is released only if it is significantly better.
 5. **Coding is the main track.** Code can be checked automatically, and improving a training method is itself coding.
 
-The exams are mostly coding: writing functions, repairing bugs, inferring a rule from examples and tracing programs, all generated at random and graded on hidden inputs. Some families are never trained on, which shows whether gains transfer or are only drill. HumanEval is reported as an outside yardstick.
+The exams are mostly coding: writing functions, repairing bugs and tracing programs, all generated at random and graded on hidden inputs. Some families are never trained on, which shows whether gains transfer or are only drill. HumanEval is reported as an outside yardstick.
 
 ## Early measurements
 

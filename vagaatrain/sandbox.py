@@ -19,6 +19,7 @@ SHA256 = "b14b2a33a64ab8b48cc21ab0fcc87d6164de8b60edb174d75a031ccea5112a81"
 FUEL = 4_000_000_000  # instructions, including about 1 billion or less to start Python
 MEMORY = 128 << 20
 OUTPUT = 1 << 16
+HOST_CALLS = 10_000  # calls out of the sandbox cost real time but almost no instructions
 MARK = "\n@@result@@"
 
 # Runs inside the sandbox. It reports what the code returned and never sees the expected
@@ -55,6 +56,10 @@ def runtime_dir() -> Path:
     return root
 
 
+class TooManyHostCalls(Exception):
+    pass
+
+
 class Sandbox:
     def __init__(self, workers: int | None = None):
         import wasmtime
@@ -68,8 +73,48 @@ class Sandbox:
         self.module = wasmtime.Module.from_file(self.engine, str(self.root / "python.wasm"))
         self.linker = wasmtime.Linker(self.engine)
         self.linker.define_wasi()
+        self._replace_host_calls()
         self.pool = ThreadPoolExecutor(workers or max(1, (os.cpu_count() or 2) // 2))
         self.lock = threading.Lock()
+        self.current = threading.local()
+
+    def _replace_host_calls(self):
+        """Waiting costs no instructions, so it would escape the limit: refuse it.
+
+        Clock and random numbers are fixed, so that everybody gets the same verdict.
+        """
+        w = self.w
+        i32, i64 = w.ValType.i32(), w.ValType.i64()
+
+        def count():
+            self.current.calls += 1  # each run has a thread to itself
+            if self.current.calls > HOST_CALLS:
+                raise TooManyHostCalls
+
+        def poll(caller, *_):
+            count()
+            return 52  # "not supported"
+
+        def clock(caller, _id, _precision, pointer):
+            count()
+            caller["memory"].write(caller, (1_700_000_000 * 10**9).to_bytes(8, "little"), pointer)
+            return 0
+
+        def randomness(caller, pointer, length):
+            count()
+            pointer, length = pointer & 0xFFFFFFFF, length & 0xFFFFFFFF
+            if length > 1 << 16:
+                return 28  # "invalid argument"
+            caller["memory"].write(caller, hashlib.shake_128(b"vagaatrain").digest(length), pointer)
+            return 0
+
+        self.linker.allow_shadowing = True
+        for name, params, function in (
+            ("poll_oneoff", [i32] * 4, poll),
+            ("clock_time_get", [i32, i64, i32], clock),
+            ("random_get", [i32, i32], randomness),
+        ):
+            self.linker.define_func("wasi_snapshot_preview1", name, w.FuncType(params, [i32]), function, access_caller=True)
 
     def run(self, program: str, *args: str, fuel: int = FUEL) -> str | None:
         """Standard output of the program, or None if it crashed or hit a limit."""
@@ -78,12 +123,14 @@ class Sandbox:
                 return None
         except UnicodeEncodeError:
             return None
-        w, out, size = self.w, [], 0
+        w, out, size, writes = self.w, [], 0, 0
+        self.current.calls = 0
 
         def write(data: bytes) -> int:
-            nonlocal size
+            nonlocal size, writes
             size += len(data)
-            if size > OUTPUT:
+            writes += 1  # not self.current: output arrives on another thread
+            if size > OUTPUT or writes > HOST_CALLS:
                 return -1
             out.append(bytes(data))
             return len(data)
@@ -105,7 +152,7 @@ class Sandbox:
         except w.ExitTrap as e:
             if e.code:
                 return None
-        except (w.Trap, w.WasmtimeError):
+        except (w.Trap, w.WasmtimeError, TooManyHostCalls):
             return None
         finally:
             self.last_fuel = fuel - store.get_fuel()

@@ -179,16 +179,23 @@ def _repair(r: random.Random, level: int):
 
 
 def _induce(r: random.Random, level: int):
+    if level <= 2:  # a small formula; the later levels use lists and text
+        a, b = r.choice([(1, r.randint(2, 9)), (r.randint(2, 9), 0)]) if level == 1 else (r.randint(2, 6), r.choice([-1, 1]) * r.randint(1, 9))
+        inputs = r.sample(range(-20, 40), 16)
+        want = [str(a * x + b) for x in inputs]
+        return _pack(f"Work out the rule from these examples and write a Python function `f(x)` that follows it. x is an integer.\n\n{_examples(inputs, want, 6)}", inputs, want, 6)
     kind, shown = r.choice(["list", "text"]), 7 - level // 2
     while True:
-        _, _, _, inputs, want = _pipeline(r, kind, (level + 1) // 2)
+        _, _, _, inputs, want = _pipeline(r, kind, level - 2)
         same = sum(json.dumps(x) == w for x, w in zip(inputs[:shown], want))
         if same <= 1 and len(set(want[:shown])) >= (2 if want[0] in ("true", "false") else 4):
             break  # the examples say enough to find the rule
     return _pack(f"Work out the rule from these examples and write a Python function `f(x)` that follows it.\n\n{_examples(inputs, want, shown)}", inputs, want, shown)
 
 
-FAMILIES = {"write_list": _write("list"), "write_text": _write("text"), "repair": _repair, "induce": _induce}
+FAMILIES = {"write_list": _write("list"), "write_text": _write("text"), "repair": _repair}
+# Ready for larger models. A 0.5B model solves none of these, so it could learn nothing from them.
+ADVANCED = {"induce": _induce}
 TRANSFER = {"records": _write("records")}
 
 

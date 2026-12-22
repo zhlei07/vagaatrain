@@ -75,7 +75,7 @@ def _shop(r: random.Random, level: int):
 TRAIN_FAMILIES = {**coding.FAMILIES, "trace": _program}
 # Never used for training. They show whether gains transfer or are only drill.
 TRANSFER_FAMILIES = {**coding.TRANSFER, "chain": _chain, "shop": _shop}
-_ALL = TRAIN_FAMILIES | TRANSFER_FAMILIES
+_ALL = TRAIN_FAMILIES | TRANSFER_FAMILIES | coding.ADVANCED
 _NUMBER_ANSWER = {"trace", "chain", "shop"}
 
 
