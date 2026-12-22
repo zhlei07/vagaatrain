@@ -322,3 +322,10 @@ def test_version_mismatch_is_explained(coordinator, tmp_path, monkeypatch):
     monkeypatch.setattr("vagaatrain.worker.PROTOCOL", 999)
     with pytest.raises(SystemExit, match="please update"):
         Worker(f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}", tmp_path / "n", None).run()
+
+
+def test_nodes_refuse_a_network_with_another_charter(coordinator, tmp_path, monkeypatch):
+    monkeypatch.setattr("vagaatrain.coordinator.CHARTER", "0" * 64)
+    coordinator.publish("sampling")
+    with pytest.raises(SystemExit, match="different charter"):
+        Worker(f"vagaatrain://{coordinator.url[7:]}/{coordinator.identity.id}", tmp_path / "n", None).run()

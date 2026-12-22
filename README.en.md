@@ -8,6 +8,12 @@ Early P2P software such as Vagaa, eMule and BitTorrent showed that ordinary peop
 
 > **Status: early prototype.** Use it on one machine or a trusted local network. Do not expose it to the internet yet.
 
+## The root rule
+
+**This network has one ultimate purpose: to produce the strongest open model.** It is written in the [charter](vagaatrain/CHARTER.md), and the charter's hash is part of the protocol: nodes refuse to work for a network with a different one.
+
+The goal is **full decentralisation**, with no person, company or server able to decide alone what is released. There is still one coordinator today. The plan for removing it is in [docs/DECENTRALIZATION.md](docs/DECENTRALIZATION.md) (Chinese).
+
 ## Ideas
 
 1. **Volunteers sample; they do not train.** Most reinforcement learning compute goes into generating attempts (about 4.5 times the training compute in INTELLECT-2), and that splits easily across strangers' machines. Synchronising gradients needs far more bandwidth than homes have.
@@ -64,6 +70,7 @@ What exists today is bounded self-improvement: the model trains on its own verif
 ## Known gaps
 
 - The coordinator is a single point of control.
+- The charter requires public training data, but samples are still kept only by the coordinator.
 - There is no Sybil resistance: a banned person can return with a new identity.
 - Traffic is signed but not encrypted, and peers see each other's IP addresses.
 - There is no NAT traversal.

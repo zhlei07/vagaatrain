@@ -8,7 +8,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import PROTOCOL, tasks
+from . import CHARTER, PROTOCOL, tasks
 from .blobs import BlobStore, fetch
 from .idle import may_work
 from .identity import Identity, sign_request, unseal
@@ -75,6 +75,8 @@ class Worker:
         job = unseal(self.coordinator, self.call("/job"))
         if job.get("protocol") != PROTOCOL:
             raise SystemExit("this coordinator runs a different version of VagaaTrain; please update")
+        if job.get("charter") != CHARTER:
+            raise SystemExit("this network follows a different charter; refusing to work for it")
         return job
 
     def prepare(self, job: dict):

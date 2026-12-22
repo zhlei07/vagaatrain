@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import PROTOCOL, tasks
+from . import CHARTER, PROTOCOL, tasks
 from .blobs import BlobStore
 from .identity import Identity, RequestChecker, seal
 from .worker import unit_seeds
@@ -107,7 +107,7 @@ class Coordinator:
     def publish(self, phase: str):
         c, s = self.cfg, self.state
         doc = {
-            "protocol": PROTOCOL, "run": s["run"], "round": s["round"], "phase": phase, "adapter": s["adapter"], "model": c.model,
+            "protocol": PROTOCOL, "charter": CHARTER, "run": s["run"], "round": s["round"], "phase": phase, "adapter": s["adapter"], "model": c.model,
             "revision": c.revision, "rank": c.rank, "max_new": c.max_new, "temperature": c.temperature,
         }
         sealed = seal(self.identity, doc)
