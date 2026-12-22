@@ -66,7 +66,7 @@ def quick(monkeypatch):
         monkeypatch.setitem(LIMITS, name, (1, 99))
 
 
-def test_records(tmp_path):
+def test_records(tmp_path, monkeypatch):
     n, me, now = Network(start=1000, pow_bits=2), Identity(tmp_path / "k"), 1001
     assert (tmp_path / "k").stat().st_mode & 0o077 == 0
     raw = make_record(me, n, 0, "r", "unit", 3, {"x": 1})
@@ -85,6 +85,9 @@ def test_records(tmp_path):
     book.open(0, "r")
     assert book.add(raw, now) == "new" and book.add(raw, now) == "known"
     assert book.add(make_record(me, n, 0, "r", "unit", 3, {"x": 2}), now) == "known"  # the first statement counts
+    monkeypatch.setattr(identity, "worked", lambda *_: pytest.fail("a second statement must be cheap to refuse"))
+    assert book.add(json.dumps({"text": json.loads(raw)["text"].replace('"x": 1', '"x": 3'), "nonce": 0, "sig": ""}), now) == "known"
+    monkeypatch.undo()
     late = make_record(me, n, 0, "r", "candidate", 0, {})
     assert book.add(late, n.exam_begins(0)) == "late" and book.add(late, n.exam_begins(0) - 1) == "new"
     book.open(1, "s")
@@ -499,3 +502,33 @@ def test_nobody_can_choose_to_be_first(alone, tmp_path):
     assert len(first) == 12 and first == order()
     alone.lot = "another node or round"
     assert order() != first
+
+
+def test_work_can_be_done_before_the_content_is_known(alone, monkeypatch):
+    n, me = Network(start=1000, pow_bits=3), alone.identity
+    nonce = identity.make_ticket(me, n, 0, "r", "candidate", 0)
+    monkeypatch.setattr(identity, "work", lambda *_: pytest.fail("already done"))
+    for body in ({"a": 1}, {"a": 2}):
+        assert read_record(make_record(me, n, 0, "r", "candidate", 0, body, nonce=nonce), n, 0, "r")["body"] == body
+    for number, seed, kind in ((1, "r", "candidate"), (0, "s", "candidate")):  # not for another round
+        monkeypatch.setattr(identity, "worked", lambda text, x, bits, want=identity.ticket(n, 0, "r", "candidate", 0, me.public): text == want)
+        assert read_record(make_record(me, n, number, seed, kind, 0, {}, nonce=nonce), n, number, seed) is None
+
+
+def test_a_slow_trainer_still_hands_in_its_own_answers(alone, monkeypatch):
+    exam_time(alone, monkeypatch)
+    now, extra = node.time.time, [2 - alone.network.exam_seconds / 2]
+    monkeypatch.setattr(node.time, "time", lambda: now() + extra[0])
+    assert alone.network.exam_begins(0) < node.time.time() < alone.network.answers_due(0)
+    write = rules.Exam.write
+
+    def slow(self, *a):
+        extra[0] += alone.network.exam_seconds * 0.3
+        return write(self, *a)
+
+    monkeypatch.setattr(rules.Exam, "write", slow)
+    alone.mine, alone.salt, handed = {"model": model(alone.store, 90)["model"], "parent": node.BASE, "levels": {}}, "s", []
+    monkeypatch.setattr(alone, "reveal", lambda sheets: handed.append(sheets) or True)
+    alone.sit_exam()
+    assert handed[0]["new"] and handed[0]["old"] is None
+    monkeypatch.undo()

@@ -37,7 +37,17 @@ Qwen2.5-0.5B, small samples, counting only tokens the model was unsure of:
 
 A unit below 0.9 is rejected, and after two rejections a node is ignored.
 
-Both experiments used Qwen2.5-Coder-0.5B on one Mac and took about 35 minutes.
+All experiments used Qwen2.5-Coder-0.5B on one Mac and took 35 to 60 minutes.
+
+**Experiment 3, the network without a server, five rounds**, about an hour, with the same kinds of nodes as experiment 2. Scores are those of the honest node that did no training.
+
+| Exam | Before | After | p |
+|---|---|---|---|
+| HumanEval (164) | 53.0% | 57.9% | 0.058 (not significant) |
+| Trained families, fixed exam (280) | 41.1% | **61.8%** | <0.001 |
+| Families never trained on (210) | 35.2% | 39.0% | 0.092 (not significant) |
+
+All forgeries and planted text were caught. But the trainer missed a deadline in two of the five rounds, which produced nothing, and in round four a borderline candidate (p=0.047 on one node, 0.095 on the other) made the two honest nodes choose differently. Since then the proof of work is done in advance and the new model's answers are handed in first.
 
 **Experiment 2, the network without a server.** One trainer, one honest node, one node publishing planted text and one forging exam answers; three rounds.
 
@@ -57,7 +67,7 @@ Two rounds released a model, and both honest nodes chose the same one independen
 | Trained families, fixed exam (280) | 41.1% | **68.6%** | <0.001 |
 | Families never trained on (210) | 35.2% | 35.7% | 0.5 |
 
-**Both runs improved, but they are small.** HumanEval rose in both. Families that were never trained on improved only in experiment 2, so that remains open. Two earlier runs with an older question bank and another model produced nothing worth releasing.
+**All three runs improved, but they are small.** HumanEval rose in all of them, significantly in two. Families that were never trained on improved significantly only in experiment 2, so that remains open. Experiment 3 had more rounds than experiment 2 but did no better, so the gains may level off quickly. Two earlier runs with an older question bank and another model produced nothing worth releasing.
 
 ## The results belong to everyone
 

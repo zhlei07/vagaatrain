@@ -78,13 +78,27 @@ def work_seconds(bits: int) -> float:
     return 0.03 * 2**bits
 
 
+def ticket(network, number: int, beacon: str, kind: str, index: int, key: str) -> str:
+    """What the work is done for: one place in one round for one identity, whatever the record says.
+
+    The time it takes is a matter of luck, so it must be possible before the content is known.
+    The beacon stops anyone from doing it before the round begins.
+    """
+    return json.dumps(["ticket", network.id, number, beacon, kind, index, key])
+
+
+def make_ticket(identity: Identity, network, number: int, beacon: str, kind: str, index: int, deadline=float("inf")) -> int | None:
+    return work(ticket(network, number, beacon, kind, index, identity.public), network.pow_bits + KINDS[kind], deadline)
+
+
 # ---- records ------------------------------------------------------------------------
-def make_record(identity: Identity, network, number: int, beacon: str, kind: str, index: int, body: dict, deadline=float("inf")) -> str | None:
-    """A signed statement with proof of work. The beacon stops anyone from working ahead."""
+def make_record(identity: Identity, network, number: int, beacon: str, kind: str, index: int, body: dict, deadline=float("inf"), nonce: int | None = None) -> str | None:
+    """A signed statement with proof of work, which can be done in advance with make_ticket."""
     text = json.dumps({
         "network": network.id, "round": number, "beacon": beacon, "kind": kind, "index": index, "body": body, "key": identity.public,
     }, sort_keys=True)
-    nonce = work(text, network.pow_bits + KINDS[kind], deadline)
+    if nonce is None:
+        nonce = make_ticket(identity, network, number, beacon, kind, index, deadline)
     if nonce is None:
         return None
     return json.dumps({"text": text, "nonce": nonce, "sig": identity.sign(f"vagaatrain-record\n{nonce}\n{text}".encode())})
@@ -114,7 +128,7 @@ def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
             or r["beacon"] != beacon or type(nonce) is not int or not 0 <= nonce < 1 << 63
             or type(r["index"]) is not int or not 0 <= r["index"] < top or not isinstance(r["body"], dict)
             or not verify(r["key"], f"vagaatrain-record\n{nonce}\n{text}".encode(), sig)
-            or not worked(text, nonce, network.pow_bits + KINDS[r["kind"]])
+            or not worked(ticket(network, number, beacon, r["kind"], r["index"], r["key"]), nonce, network.pow_bits + KINDS[r["kind"]])
         ):
             return None
         return {"id": record_name(raw), "node": fingerprint(r["key"]), "kind": r["kind"], "index": r["index"], "body": r["body"], "raw": raw}
@@ -145,6 +159,10 @@ class RecordBook:
     def add(self, raw: str, now: float | None = None) -> str:
         """Returns "new", "known", "late", "early" (ask again when the exam begins) or "bad"."""
         number, beacon = self.number, self.beacon
+        # The same work is good for many statements about one place, so a second one must cost us
+        # next to nothing. It is refused whether it is valid or not.
+        if self.taken(raw):
+            return "known"
         r = read_record(raw, self.network, number, beacon)
         if r is None:
             return "bad"
@@ -171,6 +189,13 @@ class RecordBook:
             self.slots.add(slot)
             self.items[r["id"]] = r
         return "new"
+
+    def taken(self, raw: str) -> bool:
+        try:
+            r = json.loads(json.loads(raw)["text"]) if len(raw) <= MAX_RECORD else {}
+            return (fingerprint(r["key"]), r["kind"], r["index"]) in self.slots
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return False
 
     def ids(self) -> list[str]:
         with self.lock:

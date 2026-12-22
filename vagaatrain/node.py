@@ -21,7 +21,7 @@ from pathlib import Path
 from . import rules, tasks
 from .beacon import Beacon
 from .blobs import BlobStore, fetch, is_digest, is_manifest
-from .identity import KINDS, Identity, RecordBook, commitment, make_record, record_name, work_seconds
+from .identity import KINDS, Identity, RecordBook, commitment, make_record, make_ticket, record_name, work_seconds
 from .idle import may_work
 from .net import Net
 from .network import Network, unpack
@@ -99,6 +99,7 @@ class Node:
         self.failed_strangers, self.unit_seconds = 0, 0.0
         self.looked, self.skipped = True, 0  # whether we looked for better models this round
         self.background, self.feeding = Background(), threading.Lock()
+        self.tickets, self.stamper = {}, ThreadPoolExecutor(1)  # proof of work done in advance
         self.net = Net(network.id, self.home / "transport.key", self.answer, mode, relays)
         for address in [*peers, *self.state["peers"]]:
             self.learn(address)
@@ -227,7 +228,11 @@ class Node:
             time.sleep(every * random.uniform(0.7, 1.3))
 
     def publish(self, kind: str, index: int, body: dict, deadline: float) -> bool:
-        raw = make_record(self.identity, self.network, self.number, self.random, kind, index, body | {"at": self.net.address}, deadline)
+        early = self.tickets.pop(kind, None)
+        nonce = early.result() if early else None
+        if time.time() > deadline:
+            return False
+        raw = make_record(self.identity, self.network, self.number, self.random, kind, index, body | {"at": self.net.address}, deadline, nonce)
         return raw is not None and self.book.add(raw) == "new"
 
     def download(self, manifest: dict, author: str | None = None, budget: float = 120) -> bytes:
@@ -381,7 +386,8 @@ class Node:
     def make_candidate(self):
         self.trained = True
         n, number = self.network, self.number
-        ready_by = n.exam_begins(number) - MARGIN - work_seconds(n.pow_bits + KINDS["candidate"])
+        early = self.tickets.get("candidate")
+        ready_by = n.exam_begins(number) - 2 * MARGIN - (0 if early and early.done() else work_seconds(n.pow_bits + KINDS["candidate"]))
         while time.time() < n.sampling_ends(number) + n.train_seconds / 4 and self.units_to_check():
             if r := self.next_unit():
                 self.check_unit(r)
@@ -433,12 +439,16 @@ class Node:
         self.sat = True
         if not self.mine:
             return
-        sheets = {}
-        for name, manifest in (("old", self.state["champion"]), ("new", self.mine["model"])):
-            self.load(manifest)
-            sheets[name] = self.exam().write(self.engine, self.network.max_new)
+        started = time.time()
+        self.load(self.mine["model"])
+        sheets = {"new": self.exam().write(self.engine, self.network.max_new), "old": None}
+        used = time.time() - started
+        # The current model's answers only save the others time. Being late would cost us the round.
+        if time.time() + 1.5 * used < self.network.answers_due(self.number) - MARGIN:
+            self.load(self.state["champion"])
+            sheets["old"] = self.exam().write(self.engine, self.network.max_new)
         self.sheets = sheets
-        self.log("answered", sent=self.reveal(sheets))
+        self.log("answered", seconds=round(time.time() - started), both=sheets["old"] is not None, sent=self.reveal(sheets))
 
     def result(self, answers, own: bool, helps: bool | None) -> dict | None:
         if own:
@@ -500,7 +510,7 @@ class Node:
                 if result is None:
                     raise ValueError("forged answers")
                 contenders[name], bodies[name], authors[name], authors_at[name] = result, body, who, sheet.get("at")
-                if old is None and body.get("parent") == self.champion:
+                if old is None and data.get("old") and body.get("parent") == self.champion:
                     self.load(self.state["champion"])
                     old = self.result(data["old"], own, None)  # the yardstick for every candidate
             except OSError:
@@ -582,6 +592,11 @@ class Node:
     def open_round(self, number: int, seed: str):
         self.number, self.random = number, seed
         self.book.open(number, seed)
+        self.tickets = {}
+        if self.train:
+            for kind in ("candidate", "answers"):
+                until = self.network.exam_begins(number) - MARGIN
+                self.tickets[kind] = self.stamper.submit(make_ticket, self.identity, self.network, number, seed, kind, 0, until)
         self.background.jobs, self.lot, self.absent = {}, secrets.token_hex(16), Counter()
         self.samples, self.judged, self.refused, self.empty, self.early = [], set(), set(), set(), set()
         self.trained = self.sat = self.chosen = self.looked = False
