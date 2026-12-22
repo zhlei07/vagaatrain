@@ -1,6 +1,7 @@
 """Fast tests. None of these load a language model."""
 
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -14,7 +15,7 @@ from vagaatrain import tasks
 from vagaatrain.blobs import CHUNK, BlobStore, fetch
 from vagaatrain.coordinator import Config, Coordinator, select, serve, sign_test
 from vagaatrain.engine import choose, public_gumbel
-from vagaatrain.identity import Identity, check_request, seal, sign_request, unseal
+from vagaatrain.identity import Identity, RequestChecker, seal, sign_request, unseal
 from vagaatrain.worker import ChunkHandler, parse_link
 
 
@@ -41,20 +42,27 @@ def coordinator(tmp_path):
 
 def post(c, node, path, data, headers=None):
     body = json.dumps(data).encode()
-    request = urllib.request.Request(c.url + path, body, headers or sign_request(node, path, body))
+    request = urllib.request.Request(c.url + path, body, headers or sign_request(node, c.identity.id, path, body))
     with urllib.request.urlopen(request, timeout=5) as r:
         return json.loads(r.read())
 
 
 # ---- identity -----------------------------------------------------------------
 def test_request_signature(tmp_path):
-    node = Identity(tmp_path / "a")
-    headers = sign_request(node, "/submit", b"body")
-    assert check_request(headers, "/submit", b"body") == node.id
-    assert check_request(headers, "/submit", b"other") is None
-    assert check_request(headers, "/lease", b"body") is None
-    assert check_request({}, "/submit", b"body") is None
-    assert check_request(headers | {"X-VT-Time": str(int(time.time()) - 9999)}, "/submit", b"body") is None
+    node, here = Identity(tmp_path / "a"), "c" * 64
+
+    def check(headers, path, body, audience=here):
+        return RequestChecker(audience)(headers, path, body)
+
+    headers = sign_request(node, here, "/submit", b"body")
+    assert check(headers, "/submit", b"body") == node.id
+    assert check(headers, "/submit", b"other") is None
+    assert check(headers, "/lease", b"body") is None
+    assert check(headers, "/submit", b"body", "d" * 64) is None  # signed for another coordinator
+    assert check({}, "/submit", b"body") is None
+    assert check(headers | {"X-VT-Time": str(int(time.time()) - 9999)}, "/submit", b"body") is None
+    once = RequestChecker(here)
+    assert once(headers, "/submit", b"body") == node.id and once(headers, "/submit", b"body") is None  # replay
     assert (tmp_path / "a").stat().st_mode & 0o077 == 0
     assert Identity(tmp_path / "a").id == node.id
 
@@ -89,6 +97,39 @@ def test_swarm_uses_peers_and_survives_a_corrupt_one(tmp_path):
     assert stats["peers"] == 7 and stats["origin"] == 0
     with pytest.raises(OSError):
         fetch(BlobStore(tmp_path / "x"), manifest, [chunk_server(evil)], chunk_server(evil))
+
+
+def test_hostile_peers_cannot_stall_or_crash_a_download(tmp_path, monkeypatch):
+    monkeypatch.setattr("vagaatrain.blobs.PEER_DEADLINE", 1)
+
+    def raw_peer(reply, gap):
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def run():
+            while True:
+                conn, _ = listener.accept()
+                threading.Thread(target=talk, args=(conn,), daemon=True).start()
+
+        def talk(conn):
+            try:
+                for byte in reply:
+                    conn.sendall(bytes([byte]))
+                    time.sleep(gap)
+            except OSError:
+                pass
+            conn.close()
+
+        threading.Thread(target=run, daemon=True).start()
+        return f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+    origin = BlobStore(tmp_path / "origin")
+    manifest = origin.add(b"weights")
+    head = b"HTTP/1.0 200 OK\r\n"
+    peers = [raw_peer(b"nonsense\r\n\r\n", 0), raw_peer(head + b"X-Slow: " + b"a" * 500, 0.1), raw_peer(head + b"\r\n" + b"a" * 500, 0.1)]
+    started = time.time()
+    mine = BlobStore(tmp_path / "mine")
+    assert fetch(mine, manifest, peers, chunk_server(origin))["origin"] == 1
+    assert mine.assemble(manifest) == b"weights" and time.time() - started < 6
 
 
 def test_blob_paths_cannot_escape(tmp_path):
@@ -150,10 +191,10 @@ def test_sign_test():
 
 def test_select():
     def s(task, ok, *ids):
-        return {"task": task, "correct": ok, "completion": list(ids)}
+        return {"task": task, "correct": ok, "trainable": ok and 7 not in ids, "completion": list(ids)}
 
     out = select([s("a", True, 1), s("a", True, 1), s("a", True, 1, 2), s("a", True, 1, 2, 3), s("a", False, 9),
-                  s("easy", True, 4), s("easy", True, 5), s("bad", False, 6)])
+                  s("easy", True, 4), s("easy", True, 5), s("bad", False, 6), s("inexact", True, 7)])
     assert [(x["task"], x["completion"]) for x in out] == [("a", [1]), ("a", [1, 2]), ("easy", [4])]
 
 
@@ -165,7 +206,7 @@ def test_lease_and_submit_rules(coordinator, tmp_path):
     assert post(coordinator, a, "/lease", {"round": 5})["unit"] is None
     good = {"round": 0, "unit": unit["id"], "completions": [[1, 99], [2, 99]]}
     assert post(coordinator, b, "/submit", good)["result"] == "not your unit"
-    for bad in ([[1]], [[1], []], [[1], [100]], [[1], [-1]], [[1], [True]], [[1], ["x"]], "no", [[1], [1] * 999]):
+    for bad in ([[1]], [[1], []], [[1], [100]], [[1], [99, 1]], [[1], [-1]], [[1], [True]], [[1], ["x"]], "no", [[1], [1] * 999]):
         with pytest.raises(urllib.error.HTTPError) as e:
             post(coordinator, a, "/submit", good | {"completions": bad})
         assert e.value.code == 400
@@ -187,8 +228,39 @@ def test_unproven_node_cannot_flood_the_verifier(coordinator, tmp_path):
 def test_expired_lease_goes_to_another_node(coordinator, tmp_path):
     a, b = Identity(tmp_path / "a"), Identity(tmp_path / "b")
     unit = post(coordinator, a, "/lease", {"round": 0})["unit"]
+    deadline = coordinator.units[unit["id"]]["deadline"]
+    post(coordinator, a, "/lease", {"round": 0})
+    assert coordinator.units[unit["id"]]["deadline"] == deadline  # asking again buys no time
     coordinator.units[unit["id"]]["deadline"] = 0
+    second = post(coordinator, a, "/lease", {"round": 0})["unit"]
+    assert second["id"] != unit["id"]
+    coordinator.units[second["id"]]["deadline"] = 0
+    assert post(coordinator, a, "/lease", {"round": 0})["unit"] is None  # too many timeouts
     assert post(coordinator, b, "/lease", {"round": 0})["unit"] == unit
+
+
+def test_one_address_cannot_hold_every_unit(coordinator, tmp_path):
+    coordinator.cfg.units = 100
+    got = [post(coordinator, Identity(tmp_path / str(i)), "/lease", {"round": 0})["unit"] for i in range(10)]
+    assert sum(u is not None for u in got) == 8
+
+
+def test_only_fully_reproduced_text_is_trained_on(coordinator, monkeypatch):
+    class Engine(FakeEngine):
+        def encode(self, prompt):
+            return [1]
+
+        def check(self, prompts, *_):
+            return [(0, 20, 40), (1, 20, 40)]
+
+        def decode(self, ids):
+            return "5"
+
+    coordinator.engine = Engine()
+    monkeypatch.setattr("vagaatrain.coordinator.tasks.grade", lambda *_: True)
+    unit = coordinator.lease("n", 0, "ip")
+    got = coordinator.judge(unit["id"], [[5, 99], [5, 99]])
+    assert [(s["correct"], s["trainable"]) for s in got] == [(True, True), (True, False)]
 
 
 def test_unsigned_and_banned_nodes_are_refused(coordinator, tmp_path):

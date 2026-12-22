@@ -1,23 +1,48 @@
 """Content-addressed chunk storage and swarm download (the ed2k/BitTorrent part)."""
 
 import hashlib
+import http.client
 import random
 import re
-import urllib.request
+import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHUNK = 1 << 20
+PEER_DEADLINE = 30  # seconds for one chunk
+ORIGIN_DEADLINE = 180
 HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+def _request(source: str, digest: str, deadline: float) -> bytes:
+    """Get one chunk within a hard time limit, however slowly the other side trickles.
 
+    http.client follows no redirects and uses no proxy, which is what we want with peers.
+    """
+    conn = http.client.HTTPConnection(source.removeprefix("http://"), timeout=5)
+    conn.connect()
+    sock = conn.sock
 
-# Peers are untrusted: never follow their redirects, never go through a proxy.
-_opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    def abort():
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    timer = threading.Timer(deadline, abort)
+    timer.daemon = True
+    timer.start()
+    try:
+        conn.request("GET", f"/chunk/{digest}")
+        response = conn.getresponse()
+        if response.status == 404:
+            raise FileNotFoundError(digest)
+        return response.read(CHUNK + 1)
+    finally:
+        timer.cancel()
+        conn.close()
+        sock.close()
 
 
 def sha(data: bytes) -> str:
@@ -75,13 +100,17 @@ def fetch(store: BlobStore, manifest: dict, peers: list[str], origin: str) -> di
             if source in dropped:
                 continue
             try:
-                with _opener.open(f"{source}/chunk/{digest}", timeout=20) as r:
-                    data = r.read(CHUNK + 1)
-            except OSError:
+                data = _request(source, digest, ORIGIN_DEADLINE if source == origin else PEER_DEADLINE)
+            except FileNotFoundError:
                 continue  # the peer may simply not have this chunk yet
+            except (OSError, http.client.HTTPException, ValueError):
+                if source != origin:
+                    dropped.add(source)  # unreachable, too slow or not speaking HTTP
+                continue
             if sha(data) != digest:
                 stats["bad"] += 1
-                dropped.add(source)
+                if source != origin:
+                    dropped.add(source)
                 continue
             store.put(data)
             stats["origin" if source == origin else "peers"] += 1

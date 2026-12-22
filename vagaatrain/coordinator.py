@@ -13,11 +13,13 @@ from pathlib import Path
 
 from . import tasks
 from .blobs import BlobStore
-from .identity import Identity, check_request, seal
+from .identity import Identity, RequestChecker, seal
 from .worker import unit_seeds
 
 MAX_BODY = 4 << 20
 PEER_TTL = 600
+UNPROVEN_PER_IP = 8  # open units for all nodes without credit behind one address
+MAX_TIMEOUTS = 2  # per node and round
 
 
 @dataclass
@@ -52,13 +54,13 @@ def sign_test(wins: int, losses: int) -> float:
 
 
 def select(samples: list[dict], per_task: int = 2) -> list[dict]:
-    """Keep correct, finished, distinct answers. Tasks that are always solved teach little."""
+    """Keep distinct answers that are fit for training. Tasks that are always solved teach little."""
     groups = defaultdict(list)
     for s in samples:
         groups[s["task"]].append(s)
     out = []
     for group in groups.values():
-        good = {tuple(s["completion"]): s for s in group if s["correct"]}
+        good = {tuple(s["completion"]): s for s in group if s["trainable"]}
         always = all(s["correct"] for s in group)
         out += sorted(good.values(), key=lambda s: len(s["completion"]))[: 1 if always else per_task]
     return out
@@ -68,6 +70,7 @@ class Coordinator:
     def __init__(self, home: Path, config: Config, engine):
         self.home, self.cfg, self.engine = Path(home), config, engine
         self.identity = Identity(self.home / "coordinator.key")
+        self.check_request = RequestChecker(self.identity.id)
         self.store = BlobStore(self.home / "chunks")
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue(maxsize=256)
@@ -120,25 +123,35 @@ class Coordinator:
             items.append([family, level, tasks.derive("task", self.state["run"], self.state["round"], uid, i)])
         return {"id": uid, "items": items, "samples": self.cfg.samples}
 
-    def lease(self, node: str, round_no: int) -> dict | None:
-        now = time.time()
+    def lease(self, node: str, round_no: int, ip: str) -> dict | None:
+        now, proven = time.time(), self.credits[node] > 0
         with self.lock:
             if self.phase != "sampling" or round_no != self.state["round"]:
                 return None
-            # Checking costs us work, so an unproven node gets one unchecked unit at a time.
-            pending = sum(u["state"] == "submitted" and u["node"] == node for u in self.units.values())
-            if pending >= (3 if self.credits[node] else 1):
+            units = list(self.units.values())
+            for u in units:
+                if u["state"] == "leased" and u["deadline"] < now:
+                    u["state"] = "expired"
+                    u["missed"].add(u["node"])
+            if sum(node in u["missed"] for u in units) >= MAX_TIMEOUTS:
                 return None
-            for u in self.units.values():
-                if u["state"] == "leased" and (u["node"] == node or u["deadline"] < now):
-                    break
-            else:
+            for u in units:
+                if u["state"] == "leased" and u["node"] == node:
+                    return u["unit"]  # the same lease with its original deadline
+            # Checking costs us work, so an unproven node gets one unchecked unit at a time.
+            if sum(u["state"] == "submitted" and u["node"] == node for u in units) >= (3 if proven else 1):
+                return None
+            open_here = sum(u["state"] in ("leased", "submitted") and u["ip"] == ip and not self.credits[u["node"]] for u in units)
+            if not proven and open_here >= UNPROVEN_PER_IP:
+                return None
+            u = next((u for u in units if u["state"] == "expired" and node not in u["missed"]), None)
+            if u is None:
                 # Some spare units, so that one slow node cannot hold up the round.
-                if sum(u["state"] != "rejected" for u in self.units.values()) >= self.cfg.units * 1.25 + 1:
+                if sum(u["state"] not in ("rejected", "expired") for u in units) >= self.cfg.units * 1.25 + 1:
                     return None
                 unit = self.new_unit()
-                u = self.units[unit["id"]] = {"unit": unit, "state": "leased"}
-            u |= {"node": node, "deadline": now + self.cfg.lease_seconds}
+                u = self.units[unit["id"]] = {"unit": unit, "missed": set()}
+            u |= {"state": "leased", "node": node, "ip": ip, "deadline": now + self.cfg.lease_seconds}
             return u["unit"]
 
     def submit(self, node: str, data: dict) -> str:
@@ -151,7 +164,7 @@ class Coordinator:
                 return "not your unit"
             expected = self.cfg.items * self.cfg.samples
             valid = isinstance(completions, list) and len(completions) == expected and all(
-                isinstance(c, list) and 0 < len(c) <= self.cfg.max_new
+                isinstance(c, list) and 0 < len(c) <= self.cfg.max_new and self.engine.eos not in c[:-1]
                 and all(type(t) is int and 0 <= t < self.engine.vocab for t in c)
                 for c in completions
             )
@@ -213,11 +226,14 @@ class Coordinator:
         if not ok:
             return []
         out = []
-        for (task, _), prompt, completion, rate in zip(work, prompts, completions, rates):
-            finished = completion[-1] == self.engine.eos
+        for (task, _), prompt, completion, (wrong, _, _) in zip(work, prompts, completions, checks):
+            correct = completion[-1] == self.engine.eos and tasks.grade(self.engine.decode(completion), task.answer)
             out.append({
                 "task": task.prompt, "family": task.family, "node": node, "prompt": prompt, "completion": completion,
-                "correct": finished and rate >= c.match_floor and tasks.grade(self.engine.decode(completion), task.answer),
+                "correct": correct,
+                # Train only on text we reproduced in full. The tolerance above is for
+                # hardware differences, and an attacker could hide planted tokens in it.
+                "trainable": correct and wrong == 0,
             })
         return out
 
@@ -362,7 +378,7 @@ def serve(coordinator: Coordinator, host: str, port: int) -> ThreadingHTTPServer
             if not 0 <= size <= MAX_BODY:
                 return self.json({"error": "bad size"}, 413)
             body = self.rfile.read(size)
-            node = check_request(self.headers, self.path, body)
+            node = coordinator.check_request(self.headers, self.path, body)
             if node is None:
                 return self.json({"error": "bad signature"}, 401)
             if node in coordinator.banned:
@@ -374,7 +390,7 @@ def serve(coordinator: Coordinator, host: str, port: int) -> ThreadingHTTPServer
                 return self.json({"error": "bad json"}, 400)
             coordinator.note_peer(node, self.client_address[0], data.get("port"))
             if self.path == "/lease":
-                return self.json({"unit": coordinator.lease(node, data.get("round"))})
+                return self.json({"unit": coordinator.lease(node, data.get("round"), self.client_address[0])})
             if self.path == "/peers":
                 return self.json({"peers": coordinator.peer_list(node)})
             if self.path == "/submit":

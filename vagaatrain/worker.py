@@ -66,7 +66,7 @@ class Worker:
 
     def call(self, path: str, payload: dict | None = None):
         body = None if payload is None else json.dumps(payload).encode()
-        headers = {} if body is None else sign_request(self.identity, path, body)
+        headers = {} if body is None else sign_request(self.identity, self.coordinator, path, body)
         with urllib.request.urlopen(urllib.request.Request(self.url + path, body, headers), timeout=60) as r:
             return json.loads(r.read())
 
@@ -138,3 +138,6 @@ class Worker:
                     self.log(f"cannot reach the coordinator ({e}), retrying")
                 waiting = "offline"
                 time.sleep(5)
+            except Exception as e:  # a volunteer's node should outlive one bad unit or reply
+                self.log(f"{type(e).__name__}: {e}; retrying")
+                time.sleep(10)

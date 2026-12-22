@@ -6,6 +6,8 @@ Public keys are 2.5 KB, so nodes and join links use the key's SHA-256 fingerprin
 import hashlib
 import json
 import os
+import secrets
+import threading
 import time
 from base64 import b64decode, b64encode
 from pathlib import Path
@@ -45,28 +47,45 @@ def verify(public: str, data: bytes, sig: str) -> bool:
         return False
 
 
-def _message(path: str, stamp: str, body: bytes) -> bytes:
-    return f"vagaatrain-request\n{path}\n{stamp}\n{hashlib.sha256(body).hexdigest()}".encode()
+def _message(audience: str, path: str, stamp: str, nonce: str, body: bytes) -> bytes:
+    return f"vagaatrain-request\n{audience}\n{path}\n{stamp}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode()
 
 
-def sign_request(identity: Identity, path: str, body: bytes) -> dict:
-    stamp = str(int(time.time()))
+def sign_request(identity: Identity, audience: str, path: str, body: bytes) -> dict:
+    """audience is the coordinator's node id, so another coordinator cannot reuse the request."""
+    stamp, nonce = str(int(time.time())), secrets.token_hex(16)
     return {
         "X-VT-Key": identity.public,
         "X-VT-Time": stamp,
-        "X-VT-Sig": identity.sign(_message(path, stamp, body)),
+        "X-VT-Nonce": nonce,
+        "X-VT-Sig": identity.sign(_message(audience, path, stamp, nonce, body)),
     }
 
 
-def check_request(headers, path: str, body: bytes) -> str | None:
-    """Return the sender's node id, or None if the request is not authentic."""
-    key, stamp, sig = (headers.get(h, "") for h in ("X-VT-Key", "X-VT-Time", "X-VT-Sig"))
-    try:
-        if abs(time.time() - int(stamp)) > MAX_SKEW:
+class RequestChecker:
+    """Authenticates requests to one coordinator and accepts each of them only once."""
+
+    def __init__(self, audience: str):
+        self.audience, self.seen, self.lock = audience, {}, threading.Lock()
+
+    def __call__(self, headers, path: str, body: bytes) -> str | None:
+        """Return the sender's node id, or None if the request is not authentic."""
+        key, stamp, nonce, sig = (headers.get(f"X-VT-{h}", "") for h in ("Key", "Time", "Nonce", "Sig"))
+        now = time.time()
+        try:
+            if abs(now - int(stamp)) > MAX_SKEW or not 16 <= len(nonce) <= 64:
+                return None
+        except ValueError:
             return None
-    except ValueError:
-        return None
-    return fingerprint(key) if verify(key, _message(path, stamp, body), sig) else None
+        if not verify(key, _message(self.audience, path, stamp, nonce, body), sig):
+            return None
+        node = fingerprint(key)
+        with self.lock:
+            self.seen = {k: t for k, t in self.seen.items() if t > now} if len(self.seen) > 10000 else self.seen
+            if self.seen.get((node, nonce), 0) > now:
+                return None
+            self.seen[node, nonce] = now + 2 * MAX_SKEW + 1
+        return node
 
 
 def seal(identity: Identity, doc: dict) -> dict:
