@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from base64 import b64decode, b64encode
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -89,6 +90,11 @@ def make_record(identity: Identity, network, number: int, beacon: str, kind: str
     return json.dumps({"text": text, "nonce": nonce, "sig": identity.sign(f"vagaatrain-record\n{nonce}\n{text}".encode())})
 
 
+def record_name(raw) -> str:
+    """The id of a record. It does not depend on the signature, which could be made twice."""
+    return hashlib.sha256(json.loads(raw)["text"].encode()).hexdigest()
+
+
 def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
     """Check a record from a stranger, cheapest checks first. None if anything is wrong."""
     try:
@@ -106,7 +112,7 @@ def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
             or not worked(text, nonce, network.pow_bits + KINDS[r["kind"]])
         ):
             return None
-        return {"id": hashlib.sha256(text.encode()).hexdigest(), "node": fingerprint(r["key"]), "kind": r["kind"], "index": r["index"], "body": r["body"], "raw": raw}
+        return {"id": record_name(raw), "node": fingerprint(r["key"]), "kind": r["kind"], "index": r["index"], "body": r["body"], "raw": raw}
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
@@ -114,10 +120,14 @@ def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
 class RecordBook:
     """Records of one round. One record per node, kind and index: the first one we saw."""
 
-    LIMIT = 5000
+    # Each kind has its own room, so that a flood of units cannot crowd out the candidates.
+    ROOM = {"unit": 4000, "candidate": 500, "answers": 500}
+    KNOWN_ROOM = 1000  # more of each kind for nodes that have done good work
+    MOST = 8000
 
-    def __init__(self, network):
-        self.network, self.lock = network, threading.Lock()
+    def __init__(self, network, known=lambda node: False):
+        self.network, self.lock, self.known = network, threading.Lock(), known
+        self.count = Counter()
         self.number, self.beacon = -1, ""
         self.items: dict[str, dict] = {}
         self.slots: set = set()
@@ -125,7 +135,7 @@ class RecordBook:
     def open(self, number: int, beacon: str):
         with self.lock:
             if number != self.number:
-                self.number, self.beacon, self.items, self.slots = number, beacon, {}, set()
+                self.number, self.beacon, self.items, self.slots, self.count = number, beacon, {}, set(), Counter()
 
     def add(self, raw: str, now: float | None = None) -> str:
         """Returns "new", "known", "late" or "bad"."""
@@ -143,8 +153,9 @@ class RecordBook:
         with self.lock:
             if slot in self.slots or number != self.number:
                 return "known"
-            if len(self.items) >= self.LIMIT:
+            if self.count[r["kind"]] >= self.ROOM[r["kind"]] + (self.KNOWN_ROOM if self.known(r["node"]) else 0):
                 return "late"
+            self.count[r["kind"]] += 1
             self.slots.add(slot)
             self.items[r["id"]] = r
         return "new"

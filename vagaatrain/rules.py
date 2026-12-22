@@ -146,14 +146,14 @@ def share(right: list[bool]) -> float:
     return round(sum(right) / len(right), 4)
 
 
-def decide(network, old: dict, contenders: dict[str, dict]) -> tuple[str | None, dict]:
+def decide(network, old: dict, contenders: dict[str, dict], alpha: float | None = None) -> tuple[str | None, dict]:
     """Choose the strongest model that is proven better than the current one, or None to stay."""
     report, best = {}, None
     for name, new in contenders.items():
         p = compare(old["gate"], new["gate"])
         drop = sum(old["transfer"]) - sum(new["transfer"])
         # More contenders mean more lucky results, so each has to clear a higher bar.
-        proven = p < network.alpha / len(contenders) and drop <= network.max_transfer_drop * len(new["transfer"])
+        proven = p < (alpha or network.alpha) / len(contenders) and drop <= network.max_transfer_drop * len(new["transfer"])
         report[name] = {"gate": [share(old["gate"]), share(new["gate"])], "transfer": [share(old["transfer"]), share(new["transfer"])], "p": round(p, 5), "proven": proven}
         rank = (sum(new["gate"]), sum(new["transfer"]), name)
         if proven and (best is None or rank > best):

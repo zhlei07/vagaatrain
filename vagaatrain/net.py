@@ -27,7 +27,9 @@ MAX_REQUEST = 8 << 10
 MAX_REPLY = CHUNK + 1024
 MAX_CONNECTIONS = 128
 STREAMS = 8  # at once per connection
-SENDS = 16  # chunks sent at once
+SENDS = 64  # chunks in memory at once
+PER_CALLER = 4  # of these for one peer
+PIECE, PIECE_SECONDS = 64 << 10, 5  # a peer that reads more slowly than this is cut off
 MODES = ("private", "direct", "local")  # local: loopback only and no relay, for tests
 
 
@@ -86,7 +88,7 @@ class Net:
         self.id = bytes((await _wait(self.endpoint.id())).to_bytes()).hex()
         if self.mode != "local":
             await self.endpoint.online()
-        self.sends = asyncio.Semaphore(SENDS)
+        self.chunks, self.small = asyncio.Semaphore(SENDS), asyncio.Semaphore(SENDS)
         self.accepting = asyncio.ensure_future(self._accept())
 
     @property
@@ -148,9 +150,10 @@ class Net:
             link = await asyncio.wait_for(self._handshake(incoming), 20)
             caller = bytes((await _wait(link.remote_id())).to_bytes()).hex()
             await _wait(link.set_max_concurrent_bi_streams(STREAMS))
+            turn = asyncio.Semaphore(PER_CALLER)
             while True:
                 stream = await asyncio.wait_for(link.accept_bi(), 300)
-                asyncio.ensure_future(self._reply(stream, caller))
+                asyncio.ensure_future(self._reply(stream, caller, turn))
         except Exception:  # whatever a stranger does ends only their own connection
             pass
         finally:
@@ -160,13 +163,16 @@ class Net:
     async def _handshake(incoming):
         return await (await _wait(incoming.accept())).connect()
 
-    async def _reply(self, stream, caller: str):
+    async def _reply(self, stream, caller: str, turn):
         try:
             async with asyncio.timeout(60):
                 operation, argument = json.loads(bytes(await stream.recv().read_to_end(MAX_REQUEST)))
-                async with self.sends:
+                # Chunks wait in their own queue, so slow downloads cannot hold up the news.
+                async with turn, self.chunks if operation == "chunk" else self.small:
                     data = await asyncio.to_thread(self.answer, operation, argument, caller)
-                    await stream.send().write_all(b"-" if data is None else b"+" + data)
+                    data = b"-" if data is None else b"+" + data
+                    for i in range(0, len(data), PIECE):
+                        await asyncio.wait_for(stream.send().write_all(data[i : i + PIECE]), PIECE_SECONDS)
                     await stream.send().finish()
         except Exception:
             pass

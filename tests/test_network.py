@@ -238,8 +238,114 @@ def test_a_peer_with_forged_records_is_dropped(tmp_path):
     for x in (a, b):
         x.open_round(0, "seed")
         x.learn(a.net.address if x is b else b.net.address)
-    a.book.items["f" * 64] = {"kind": "unit", "raw": "forged"}
+    forged = json.dumps({"text": "x"})
+    a.book.items[identity.record_name(forged)] = {"kind": "unit", "raw": forged}
     b.sync(a.net.address)
     assert a.net.address in b.blocked and a.net.address not in b.peers and not b.book.ids()
     for x in (a, b):
         x.net.close()
+
+
+@pytest.fixture
+def alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "right" for x in texts])
+    x = Node(Network(start=int(time.time()), pow_bits=0, per_level=4, beacon="test"), tmp_path / "alone", (), "local", engine=Skill(), sandbox=object())
+    x.open_round(0, "seed")
+    x.ready()
+    yield x
+    x.net.close()
+
+
+def model(store, skill, note=""):
+    return {"model": store.add(b"%03d" % skill + note.encode().ljust(1000, b".")), "levels": {}}
+
+
+def test_offers_from_peers_need_the_same_proof(alone):
+    for i in range(12):  # equally strong models, again and again
+        alone.heads = {"p": model(alone.store, 30, f"copy {i}")}
+        alone.catch_up()
+    assert alone.champion == node.BASE and alone.state["tries"] == 12
+    better = model(alone.store, 90)
+    alone.heads = {"p": better}
+    alone.catch_up()
+    assert alone.champion == better["model"]["sha256"] and alone.state["tries"] == 0
+    worse_elsewhere = {"gate": [True] * 100, "transfer": [False] * 100}
+    assert rules.decide(alone.network, {"gate": [False] * 100, "transfer": [True] * 100}, {"x": worse_elsewhere}, 0.01)[0] is None
+
+
+def test_a_broken_offer_does_not_discredit_the_model(alone):
+    good = model(alone.store, 90)
+    name = good["model"]["sha256"]
+    alone.heads = {"liar": {"model": {**good["model"], "chunks": ["0" * 64]}}}
+    alone.catch_up()
+    assert alone.champion == node.BASE and name not in alone.rejected and not alone.heads
+    alone.heads = {"liar": {"model": {**good["model"], "chunks": ["0" * 64]}}, "honest": good}
+    alone.catch_up()
+    assert alone.champion == name
+
+
+def test_a_peer_cannot_make_us_ignore_a_record(alone, monkeypatch, tmp_path):
+    raw = make_record(Identity(tmp_path / "x"), alone.network, 0, "seed", "unit", 0, {})
+    name = identity.record_name(raw)
+
+    def ask(peer, operation, *_):
+        if operation == "sync":
+            return json.dumps({"peers": [], "ids": [name], "head": None}).encode()
+        return json.dumps([raw] if peer == "honest" else []).encode()
+
+    monkeypatch.setattr(alone.net, "ask", ask)
+    alone.sync("censor")
+    assert name not in alone.refused and "censor" in alone.empty
+    alone.sync("honest")
+    assert alone.book.get(name) == raw
+
+
+def test_units_cannot_crowd_out_candidates(tmp_path, monkeypatch):
+    monkeypatch.setattr(RecordBook, "ROOM", {"unit": 2, "candidate": 1, "answers": 1})
+    n = Network(start=1000, pow_bits=0)
+    people = [Identity(tmp_path / str(i)) for i in range(3)]
+    book = RecordBook(n, lambda node: node == people[2].id)
+    book.open(0, "r")
+    add = lambda who, kind, index=0: book.add(make_record(people[who], n, 0, "r", kind, index, {}), 1001)
+    assert [add(0, "unit", i) for i in range(4)] == ["new", "new", "late", "late"]
+    assert add(1, "candidate") == "new" and add(2, "unit") == "new"  # there is still room for good nodes
+
+
+def test_a_stalled_reader_does_not_block_others(tmp_path):
+    a = Net("a" * 64, tmp_path / "a", lambda o, *_: b"x" * CHUNK if o == "chunk" else b"news", "local")
+    readers = [Net("a" * 64, tmp_path / f"r{i}", lambda *_: None, "local") for i in range(2)]
+
+    async def stall(net):
+        link = await net.endpoint.connect(net.parse(a.address), net.alpn)
+        for _ in range(8):
+            stream = await link.open_bi()
+            await stream.send().write_all(b'["chunk", "x"]')
+            await stream.send().finish()
+        return link
+
+    held = readers[0]._run(stall(readers[0]), 10)  # asks for everything and reads nothing
+    started = time.time()
+    assert readers[1].ask(a.address, "sync") == b"news" and len(readers[1].ask(a.address, "chunk")) == CHUNK
+    assert time.time() - started < 3
+    held.close(0, b"")
+    for x in (a, *readers):
+        x.close()
+
+
+def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_path):
+    monkeypatch.setattr(node, "MAX_CONTENDERS", 1)
+    monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
+    exam, book = alone.exam(), alone.book
+    monkeypatch.setattr(book, "add", lambda raw: book.items.update({(r := read_record(raw, alone.network, 0, "seed"))["id"]: r}))
+    good = model(alone.store, 90)["model"]
+    for i in range(4):
+        who = Identity(tmp_path / f"t{i}")
+        engine = Skill()
+        old = exam.write(engine, 8)
+        engine.skill = 90
+        sheet = {"old": old, "new": exam.write(engine, 8)}
+        body = {"model": good if i == 3 else {**good, "chunks": ["0" * 64]}, "parent": node.BASE, "levels": {}}
+        book.add(make_record(who, alone.network, 0, "seed", "candidate", 0, body))
+        book.add(make_record(who, alone.network, 0, "seed", "answers", 0, {"file": alone.store.add(pack(sheet))}))
+    alone.choose()
+    assert alone.champion == good["sha256"] and alone.credits[who.id] == 1
