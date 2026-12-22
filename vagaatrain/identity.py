@@ -143,7 +143,7 @@ class RecordBook:
                 self.number, self.beacon, self.items, self.slots, self.count = number, beacon, {}, set(), Counter()
 
     def add(self, raw: str, now: float | None = None) -> str:
-        """Returns "new", "known", "late", "early" (ask again later) or "bad"."""
+        """Returns "new", "known", "late", "early" (ask again when the exam begins) or "bad"."""
         number, beacon = self.number, self.beacon
         r = read_record(raw, self.network, number, beacon)
         if r is None:
@@ -158,9 +158,13 @@ class RecordBook:
         with self.lock:
             if slot in self.slots or number != self.number:
                 return "known"
-            # Only those who handed in a candidate, which costs more work, may use room for answers.
-            if r["kind"] == "answers" and (now < n.exam_begins(number) or (r["node"], "candidate", 0) not in self.slots):
-                return "early"
+            if r["kind"] == "answers":
+                if now < n.exam_begins(number):
+                    return "early"
+                # Only those who handed in a candidate, which costs more work, may use room for
+                # answers. No candidate is accepted any more, so there is no point in waiting.
+                if (r["node"], "candidate", 0) not in self.slots:
+                    return "late"
             if self.count[r["kind"]] >= self.ROOM[r["kind"]] + (self.KNOWN_ROOM if self.known(r["node"]) else 0):
                 return "late"
             self.count[r["kind"]] += 1

@@ -55,6 +55,7 @@ class Node:
         self.beacon = Beacon(network.beacon, self._beacon_from_peers)
         self.peers: dict[str, float] = {}  # address -> last time it answered
         self.blocked, self.refused, self.empty = set(), set(), set()
+        self.early: set[str] = set()  # valid answers that came before the exam; ask again when it begins
         self.heads: dict[str, dict] = {}  # address -> the model that peer uses
         self.rejected = set()
         self.number = -1
@@ -141,7 +142,8 @@ class Node:
                 self.heads[peer] = head
             if peer in self.empty:
                 return
-            missing = [i for i in reply["ids"][: RecordBook.MOST] if is_digest(i) and i not in self.refused and self.book.get(i) is None]
+            skip = self.refused | (self.early if time.time() < self.network.exam_begins(number) else set())
+            missing = [i for i in reply["ids"][: RecordBook.MOST] if is_digest(i) and i not in skip and self.book.get(i) is None]
             for i in range(0, len(missing), 16):
                 records = rules.load_json(self.net.ask(peer, "records", missing[i : i + 16], 20) or b"")
                 if not isinstance(records, list):
@@ -157,6 +159,8 @@ class Node:
                         return  # a new round began meanwhile
                     if result == "bad":
                         raise ValueError
+                    if result == "early":
+                        self.early.add(record_id)
                     if result in ("known", "late"):
                         self.refused.add(record_id)  # we saw it ourselves and do not need it
                 if asked:  # it advertises what it does not deliver; others may still have it
@@ -359,7 +363,7 @@ class Node:
         self.sheets = sheets
         self.log("answered", sent=self.reveal(sheets))
 
-    def result(self, answers, own: bool, helps: bool) -> dict | None:
+    def result(self, answers, own: bool, helps: bool | None) -> dict | None:
         if own:
             return self.exam().grade(self.engine, self.sandbox, answers)
         return self.exam().verify(self.engine, self.sandbox, answers, self.network.max_new, helps)
@@ -403,7 +407,7 @@ class Node:
                 contenders[name], bodies[name], authors[name] = result, body, who
                 if old is None and body.get("parent") == self.champion:
                     self.load(self.state["champion"])
-                    old = self.result(data["old"], own, False)
+                    old = self.result(data["old"], own, None)  # the yardstick for every candidate
             except OSError:
                 self.log("candidate", node=who[:8], ok=False, why="unavailable")
             except Exception as e:
@@ -434,6 +438,7 @@ class Node:
         The bar is the same as in a public exam, and it rises with every attempt, because
         strangers may offer many models in the hope that one gets lucky. It stops rising at a
         point that a clearly better model still passes, or strangers could keep us from updating.
+        A model that passes has to do it again on other questions, which squares its luck.
         """
         self.heads = {p: h for p, h in list(self.heads.items()) if self.fits(h["model"])}
         heads = random.sample(list(self.heads.items()), len(self.heads))
@@ -451,17 +456,21 @@ class Node:
 
     def test_head(self, name: str, head: dict):
         self.rejected.add(name)
-        exam, n = rules.Exam(secrets.token_hex(16), self.network.per_level), self.network
-        try:
-            self.load(head["model"])
-        except ValueError:
-            return  # complete, but not an adapter for this model
-        new = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
-        self.load(self.state["champion"])
-        old = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+        n = self.network
         self.state["tries"] += 1
         tries = self.state["tries"]
-        winner, report = rules.decide(n, old, {name: new}, n.alpha / min(tries * (tries + 1), 200))
+        for _ in range(2):
+            exam = rules.Exam(secrets.token_hex(16), n.per_level)
+            try:
+                self.load(head["model"])
+            except ValueError:
+                return  # complete, but not an adapter for this model
+            new = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+            self.load(self.state["champion"])
+            old = exam.grade(self.engine, self.sandbox, exam.write(self.engine, n.max_new))
+            winner, report = rules.decide(n, old, {name: new}, n.alpha / min(tries * (tries + 1), 200))
+            if not winner:
+                break
         if winner:
             self.adopt(head["model"], head.get("levels"), report[name] | {"from": "peer"})
         else:
@@ -472,7 +481,7 @@ class Node:
     def open_round(self, number: int, seed: str):
         self.number, self.random = number, seed
         self.book.open(number, seed)
-        self.samples, self.judged, self.refused, self.empty = [], set(), set(), set()
+        self.samples, self.judged, self.refused, self.empty, self.early = [], set(), set(), set(), set()
         self.trained = self.sat = self.chosen = False
         self.mine, self.sheets, self.questions, self.failed_strangers = None, None, None, 0
         keep = {c for m in [self.state["champion"], *(x["data"] for x in self.state["lineage"][-50:])] if m for c in m["chunks"]}

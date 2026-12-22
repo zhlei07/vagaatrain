@@ -118,6 +118,9 @@ def test_forged_exam_answers_gain_nothing(monkeypatch):
     assert total(exam.verify(Toy(), None, sheet, 8, False)) == 3  # but they are not in the way if they do not help
     monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "1" for x in texts])  # the model is always right
     assert total(exam.verify(Toy(), None, sheet, 8, False)) == count  # nor can the old model be made to look bad
+    assert total(exam.verify(Toy(), None, sheet, 8)) == count
+    monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "5" for x in texts])
+    assert total(exam.verify(Toy(), None, sheet, 8)) == 0  # nor to look too good, which would hurt other candidates
     assert exam.verify(Toy(), None, [[5, 99]] * count, 8, True) is None
     for bad in ("x", [], [[1, 99]] * (count - 1), [[]] * count, [[99, 1]] * count, [[1]] * count, [[100, 99]] * count, [[True, 99]] * count, [["1", 99]] * count):
         assert exam.verify(Toy(), None, bad, 8, True) is None

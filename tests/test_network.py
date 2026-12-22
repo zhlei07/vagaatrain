@@ -311,7 +311,7 @@ def test_units_cannot_crowd_out_candidates(tmp_path, monkeypatch):
     assert add(1, "candidate") == "new" and add(2, "unit") == "new"  # there is still room for good nodes
     exam = n.exam_begins(0)
     sheet = lambda who, now: book.add(make_record(people[who], n, 0, "r", "answers", 0, {}), now)
-    assert sheet(1, exam - 1) == "early" and sheet(0, exam) == "early"  # before the exam, or without a candidate
+    assert sheet(1, exam - 1) == "early" and sheet(0, exam) == "late"  # before the exam, or without a candidate
     assert sheet(1, exam) == "new"
 
 
@@ -344,7 +344,7 @@ def test_a_stalled_reader_does_not_block_others(tmp_path):
 
 
 def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_path):
-    monkeypatch.setattr(node, "MAX_CONTENDERS", 1)
+    monkeypatch.setattr(node, "MAX_CONTENDERS", 2)
     monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
     exam, book = alone.exam(), alone.book
     monkeypatch.setattr(book, "add", lambda raw: book.items.update({(r := read_record(raw, alone.network, 0, "seed"))["id"]: r}))
@@ -362,3 +362,25 @@ def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_pat
         book.add(make_record(who, alone.network, 0, "seed", "answers", 0, {"file": alone.store.add(pack(sheet)), "offer": offer, "salt": "salt"}))
     alone.choose()
     assert alone.champion == good["sha256"] and +alone.credits == {who.id: 1}  # only the real author
+
+
+def test_a_lucky_offer_has_to_pass_twice(alone, monkeypatch):
+    results = iter([("x", {}), (None, {})])
+    monkeypatch.setattr(rules, "decide", lambda n, old, new, alpha: ((r := next(results))[0], {k: {} for k in new}))
+    alone.heads = {"p": model(alone.store, 30, "lucky")}
+    alone.catch_up()
+    assert alone.champion == node.BASE and next(results, None) is None
+
+
+def test_early_answers_are_checked_once(alone, monkeypatch, tmp_path):
+    raw = make_record(Identity(tmp_path / "x"), alone.network, 0, "seed", "answers", 0, {})
+    asked = []
+
+    def ask(peer, operation, *_):
+        asked.append(operation)
+        return json.dumps({"peers": [], "ids": [identity.record_name(raw)], "head": None} if operation == "sync" else [raw]).encode()
+
+    monkeypatch.setattr(alone.net, "ask", ask)
+    for _ in range(3):
+        alone.sync("p")
+    assert asked.count("records") == 1

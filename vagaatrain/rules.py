@@ -125,13 +125,14 @@ class Exam:
     def _split(self, right: list[bool]) -> dict:
         return {"gate": right[: len(self.gate)], "transfer": right[len(self.gate) :]}
 
-    def verify(self, engine, sandbox, answers, max_new: int, helps: bool) -> dict | None:
+    def verify(self, engine, sandbox, answers, max_new: int, helps: bool | None = None) -> dict | None:
         """Grade a stranger's answer sheet without trusting it. The model must be loaded.
 
-        helps says which result the stranger would like: right answers for the new model and
-        wrong ones for the old. Answers that differ from what the model would say and have
-        that result are written again by us, so forging gains nothing. Honest sheets differ
-        in places too, because of rounding. None if the sheet is malformed or mostly wrong.
+        Answers that differ from what the model would say are written again by us, so forging
+        gains nothing. Honest sheets differ in places too, because of rounding. To save time,
+        helps can name the only result the stranger could want: True for their own new model.
+        A sheet that also affects other candidates, like that of the current model, could be
+        bent either way, so it needs None. Returns None if the sheet is malformed or mostly wrong.
         """
         if not valid_answers(answers, len(self.questions), engine, max_new):
             return None
@@ -149,7 +150,7 @@ class Exam:
         if len(odd) > MAX_DEVIATING * len(answers):
             return None
         right = tasks.grade_all(self.questions, [engine.decode(a) for a in answers], sandbox)
-        redo = [i for i in odd if right[i] == helps]
+        redo = [i for i in odd if helps is None or right[i] == helps]
         if redo:
             own = self.write(engine, max_new, redo)
             for i, good in zip(redo, tasks.grade_all([self.questions[i] for i in redo], [engine.decode(a) for a in own], sandbox)):
