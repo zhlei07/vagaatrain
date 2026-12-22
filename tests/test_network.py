@@ -463,6 +463,10 @@ def test_waiting_for_strangers_does_not_delay_the_checking(alone, monkeypatch, t
     alone.background.jobs[r["id"]].set_exception(OSError())
     alone.check_unit(r)
     assert not alone.strikes[fast.id] and len(alone.units_to_check()) == 5  # missing files cost us nothing
+    assert alone.background.jobs[r["id"]] is None and not alone.background.ready(r["id"])  # nothing is kept
+    slow = alone.units_to_check()[0]["node"]
+    alone.absent[slow] = 2
+    assert slow not in {x["node"] for x in alone.units_to_check()}  # but they do not get endless attempts
 
 
 def test_slow_offers_do_not_hide_a_good_one(alone, monkeypatch):
@@ -473,3 +477,25 @@ def test_slow_offers_do_not_hide_a_good_one(alone, monkeypatch):
     started = time.time()
     alone.catch_up()
     assert alone.champion == good["model"]["sha256"] and time.time() - started < 2.5
+
+
+def test_strangers_leave_room_for_known_nodes():
+    background, gate = node.Background(), threading.Event()
+    started = [background.want(str(i), gate.wait) for i in range(10)]
+    assert started == [True] * 6 + [False] * 4
+    assert background.want("known", lambda: "x", True) and background.want("known", None, True)
+    while not background.ready("known"):
+        time.sleep(0.01)
+    assert background.take("known") == "x"
+    gate.set()
+
+
+def test_nobody_can_choose_to_be_first(alone, tmp_path):
+    for i in range(12):
+        who = Identity(tmp_path / f"n{i}")
+        alone.book.add(make_record(who, alone.network, 0, "seed", "unit", 0, {"model": node.BASE}))
+    order = lambda: [r["node"] for r in alone.units_to_check()]
+    first = order()
+    assert len(first) == 12 and first == order()
+    alone.lot = "another node or round"
+    assert order() != first

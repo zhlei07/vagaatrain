@@ -43,18 +43,18 @@ def pack(data) -> bytes:
 class Background:
     """Downloads that run beside the main work, so that waiting for a stranger never delays it."""
 
-    WORKERS = 8
+    WORKERS, RESERVED = 8, 2  # some are only for nodes that have done good work before
 
     def __init__(self):
         self.pool, self.lock = ThreadPoolExecutor(self.WORKERS), threading.Lock()
         self.active, self.jobs = 0, {}
 
-    def want(self, key: str, job) -> bool:
-        """Start a job unless it was started before. False if all workers are busy."""
+    def want(self, key: str, job, known: bool = False) -> bool:
+        """Start a job unless it was started before. False if no worker is free for it."""
         with self.lock:
             if key in self.jobs:
                 return True
-            if self.active >= self.WORKERS:
+            if self.active >= self.WORKERS - (0 if known else self.RESERVED):
                 return False
             self.active += 1
             self.jobs[key] = future = self.pool.submit(job)
@@ -65,11 +65,14 @@ class Background:
         with self.lock:
             self.active -= 1
 
-    def started(self, key: str) -> bool:
-        return key in self.jobs
-
     def ready(self, key: str) -> bool:
-        return key in self.jobs and self.jobs[key].done()
+        job = self.jobs.get(key)
+        return job is not None and job.done()
+
+    def take(self, key: str):
+        """The result, or the error, of a job. It is not kept, but the job will not run again."""
+        job, self.jobs[key] = self.jobs[key], None
+        return job.result()
 
 
 class Node:
@@ -303,13 +306,17 @@ class Node:
 
     # ---- training -------------------------------------------------------------------
     def units_to_check(self) -> list[dict]:
-        """Known good nodes first, then strangers in random order with one unit each at a time."""
-        waiting = [r for r in self.book.of("unit") if r["id"] not in self.judged and r["node"] != self.identity.id and self.strikes[r["node"]] < STRIKES and r["body"].get("model") == self.champion]
+        """Known good nodes first, then strangers in random order with one unit each at a time.
+
+        The order comes from a secret of this node. With public randomness, somebody could try
+        many identities until they have one that comes first.
+        """
+        waiting = [r for r in self.book.of("unit") if r["id"] not in self.judged and r["node"] != self.identity.id and self.strikes[r["node"]] < STRIKES and self.absent[r["node"]] < 2 and r["body"].get("model") == self.champion]
         known = sorted((r for r in waiting if self.credits[r["node"]]), key=lambda r: (-self.credits[r["node"]], r["id"]))
-        strangers = {r["node"]: r for r in sorted(waiting, key=lambda r: r["id"]) if not self.credits[r["node"]]}
+        strangers = {r["node"]: r for r in sorted(waiting, key=lambda r: tasks.derive(self.lot, r["id"])) if not self.credits[r["node"]]}
         if self.failed_strangers >= MAX_FAILED_STRANGERS:
             strangers = {}
-        return known + sorted(strangers.values(), key=lambda r: tasks.derive(self.random, r["id"]))
+        return known + sorted(strangers.values(), key=lambda r: tasks.derive(self.lot, r["node"]))
 
     def next_unit(self) -> dict | None:
         """The next unit that is already here."""
@@ -320,7 +327,7 @@ class Node:
         limit = self.network.items * self.network.samples * self.network.max_new * 8 + 1000
         if not is_manifest(body.get("file"), limit):
             raise ValueError("bad manifest")
-        return rules.load_json(unpack(self.download(body["file"], body.get("at"), 30), limit))
+        return self.download(body["file"], body.get("at"), 30), limit  # small until it is unpacked
 
     def feed(self):
         """Start the downloads that the current phase needs."""
@@ -331,10 +338,11 @@ class Node:
             if now < n.exam_begins(number):
                 if self.train:
                     for r in self.units_to_check()[:16]:  # not far ahead of the checking
-                        self.background.want(r["id"], lambda r=r: self.get_unit(r["body"]))
+                        self.background.want(r["id"], lambda r=r: self.get_unit(r["body"]), bool(self.credits[r["node"]]))
             elif self.exam() is not None:
                 for r, sheet in self.entries()[:MAX_ENTRIES]:
-                    self.background.want(r["id"], lambda r=r, sheet=sheet: self.get_candidate(r, sheet))
+                    known = r["node"] == self.identity.id or bool(self.credits[r["node"]])
+                    self.background.want(r["id"], lambda r=r, sheet=sheet: self.get_candidate(r, sheet), known)
 
     def keep_feeding(self):
         while True:
@@ -349,7 +357,7 @@ class Node:
         n, body, node = self.network, r["body"], r["node"]
         samples, match, why = [], 0.0, "checked"
         try:
-            answers = self.background.jobs[r["id"]].result()
+            answers = rules.load_json(unpack(*self.background.take(r["id"])))
             if not rules.valid_answers(answers, n.items * n.samples, self.engine, n.max_new):
                 raise ValueError("bad answers")
             self.load(self.state["champion"])
@@ -363,7 +371,9 @@ class Node:
             self.credits[node] += 1
             self.samples += [s | {"node": node} for s in samples]
         else:
-            if why != "unavailable":  # an honest node would never send this
+            if why == "unavailable":
+                self.absent[node] += 1
+            else:  # an honest node would never send this
                 self.failed_strangers += not self.credits[node]
                 self.strikes[node] += 1
         self.log("check", node=node[:8], ok=bool(samples), match=round(match, 3), why=why, strikes=self.strikes[node])
@@ -444,7 +454,7 @@ class Node:
         lot = self.beacon.at(self.network.exam_begins(self.number))
         return sorted(found, key=lambda x: (-self.credits[x[0]["node"]], tasks.derive("order", lot, x[0]["node"])))
 
-    def get_candidate(self, r: dict, sheet: dict) -> dict:
+    def get_candidate(self, r: dict, sheet: dict) -> tuple[bytes, int]:
         """Download a candidate and its answers. Runs in the background."""
         n, offer, who = self.network, sheet.get("offer"), r["node"]
         limit = len(self.questions.questions) * n.max_new * 16 + 1000
@@ -453,11 +463,11 @@ class Node:
         if not self.fits(offer.get("model")) or not is_manifest(sheet.get("file"), limit):
             raise ValueError("bad manifest")
         end = time.time() + n.exam_seconds / 10
-        data = rules.load_json(unpack(self.download(sheet["file"], sheet.get("at"), end - time.time()), limit))
+        data = self.download(sheet["file"], sheet.get("at"), end - time.time())
         # Always look at this author's own chunk list. Someone could combine the hash of a good
         # model with a broken list, which would only show when we adopt it.
         self.download(offer["model"], sheet.get("at"), end - time.time())
-        return data
+        return data, limit  # small until it is unpacked
 
     def choose(self):
         """Check every candidate's answers and take the strongest model that is proven better.
@@ -479,12 +489,12 @@ class Node:
             seen.add(r["id"])
             who, body = r["node"], sheet.get("offer")
             try:
-                data = self.background.jobs[r["id"]].result()
+                data = self.background.take(r["id"])
                 name = body["model"]["sha256"]
                 if name in contenders or name == self.champion:
                     continue
                 own = who == self.identity.id and self.sheets
-                data = own or data
+                data = own or rules.load_json(unpack(*data))
                 self.load(body["model"])
                 result = self.result(data["new"], own, True)
                 if result is None:
@@ -572,7 +582,7 @@ class Node:
     def open_round(self, number: int, seed: str):
         self.number, self.random = number, seed
         self.book.open(number, seed)
-        self.background.jobs = {}
+        self.background.jobs, self.lot, self.absent = {}, secrets.token_hex(16), Counter()
         self.samples, self.judged, self.refused, self.empty, self.early = [], set(), set(), set(), set()
         self.trained = self.sat = self.chosen = self.looked = False
         self.mine, self.sheets, self.questions, self.failed_strangers = None, None, None, 0
