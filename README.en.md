@@ -39,6 +39,16 @@ A unit below 0.9 is rejected, and after two rejections a node is ignored.
 
 All experiments used Qwen2.5-Coder-0.5B on one Mac and took 35 to 60 minutes.
 
+**Experiment 4, after fixing the missed deadlines, three rounds**, about 35 minutes, with the same kinds of nodes as experiment 2. Scores are those of the honest node that did no training.
+
+| Exam | Before | After | p |
+|---|---|---|---|
+| HumanEval (164) | 53.0% | **61.0%** | 0.007 |
+| Trained families, fixed exam (280) | 41.1% | **67.9%** | <0.001 |
+| Families never trained on (210) | 35.2% | **41.0%** | 0.033 |
+
+Every round released a model, both honest nodes chose the same one independently each time, and all forgeries and planted text were caught.
+
 **Experiment 3, the network without a server, five rounds**, about an hour, with the same kinds of nodes as experiment 2. Scores are those of the honest node that did no training.
 
 | Exam | Before | After | p |
@@ -67,7 +77,7 @@ Two rounds released a model, and both honest nodes chose the same one independen
 | Trained families, fixed exam (280) | 41.1% | **68.6%** | <0.001 |
 | Families never trained on (210) | 35.2% | 35.7% | 0.5 |
 
-**All three runs improved, but they are small.** HumanEval rose in all of them, significantly in two. Families that were never trained on improved significantly only in experiment 2, so that remains open. Experiment 3 had more rounds than experiment 2 but did no better, so the gains may level off quickly. Two earlier runs with an older question bank and another model produced nothing worth releasing.
+**All four runs improved, but they are small.** HumanEval rose in all of them (to between 57.9% and 61.0%), significantly in three. Families that were never trained on improved significantly in experiments 2 and 4 but not in the others. The code differed slightly between runs, and the p-values are not corrected for the number of runs. More rounds did not give better scores, so the gains may level off quickly. Two earlier runs with an older question bank and another model produced nothing worth releasing.
 
 ## The results belong to everyone
 
