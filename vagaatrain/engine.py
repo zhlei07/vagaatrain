@@ -180,7 +180,10 @@ class Engine:
                 j = slice(i, i + 256)
                 logits = hidden[j].float() @ self.head.T
                 expected += choose(logits, seed_t[j], steps[j], temperature).tolist()
-                scaled = logits / (temperature or 1)
+                if temperature == 0:  # greedy answers are only compared
+                    unsure += [False] * len(logits)
+                    continue
+                scaled = logits / temperature
                 sure = scaled.max(-1).values - scaled.logsumexp(-1)
                 unsure += (sure < math.log(0.99)).tolist()
             given, i = [t for x in c for t in x], 0

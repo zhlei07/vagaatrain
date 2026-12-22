@@ -188,13 +188,12 @@ class Forger(Node):
 
     def make_candidate(self):
         self.trained = True
-        self.mine = {"model": self.store.add(b"031" + b"." * 1000), "parent": self.champion, "levels": {}, "data": None}
-        self.publish("candidate", 0, self.mine, float("inf"))
+        self.commit({"model": self.store.add(b"031" + b"." * 1000), "parent": self.champion, "levels": {}, "data": None})
 
     def sit_exam(self):
         self.sat = True
         perfect = [[1, 9]] * len(self.exam().questions)
-        self.publish("answers", 0, {"file": self.store.add(pack({"old": [[2, 9]] * len(perfect), "new": perfect}))}, float("inf"))
+        self.reveal({"old": [[2, 9]] * len(perfect), "new": perfect})
 
 
 def test_a_network_without_a_server(tmp_path, quick, monkeypatch):
@@ -266,7 +265,8 @@ def test_offers_from_peers_need_the_same_proof(alone):
         alone.catch_up()
     assert alone.champion == node.BASE and alone.state["tries"] == 12
     better = model(alone.store, 90)
-    alone.heads = {"p": better}
+    useless = {f"x{i}": {"model": {**better["model"], "sha256": f"{i:064}", "size": 9**9}} for i in range(50)}
+    alone.heads = {**useless, "p": better}  # offers that cannot fit do not hide the good one
     alone.catch_up()
     assert alone.champion == better["model"]["sha256"] and alone.state["tries"] == 0
     worse_elsewhere = {"gate": [True] * 100, "transfer": [False] * 100}
@@ -309,6 +309,10 @@ def test_units_cannot_crowd_out_candidates(tmp_path, monkeypatch):
     add = lambda who, kind, index=0: book.add(make_record(people[who], n, 0, "r", kind, index, {}), 1001)
     assert [add(0, "unit", i) for i in range(4)] == ["new", "new", "late", "late"]
     assert add(1, "candidate") == "new" and add(2, "unit") == "new"  # there is still room for good nodes
+    exam = n.exam_begins(0)
+    sheet = lambda who, now: book.add(make_record(people[who], n, 0, "r", "answers", 0, {}), now)
+    assert sheet(1, exam - 1) == "early" and sheet(0, exam) == "early"  # before the exam, or without a candidate
+    assert sheet(1, exam) == "new"
 
 
 def test_a_stalled_reader_does_not_block_others(tmp_path):
@@ -323,11 +327,18 @@ def test_a_stalled_reader_does_not_block_others(tmp_path):
             await stream.send().finish()
         return link
 
-    held = readers[0]._run(stall(readers[0]), 10)  # asks for everything and reads nothing
+    held = []
+    for _ in range(6):  # asks for everything and reads nothing
+        try:
+            held.append(readers[0]._run(stall(readers[0]), 10))
+        except OSError:
+            pass  # one connection too many
+    assert a.callers[readers[0].id][0] <= 4
     started = time.time()
     assert readers[1].ask(a.address, "sync") == b"news" and len(readers[1].ask(a.address, "chunk")) == CHUNK
     assert time.time() - started < 3
-    held.close(0, b"")
+    for link in held:
+        link.close(0, b"")
     for x in (a, *readers):
         x.close()
 
@@ -338,14 +349,16 @@ def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_pat
     exam, book = alone.exam(), alone.book
     monkeypatch.setattr(book, "add", lambda raw: book.items.update({(r := read_record(raw, alone.network, 0, "seed"))["id"]: r}))
     good = model(alone.store, 90)["model"]
-    for i in range(4):
+    for i in range(5):
         who = Identity(tmp_path / f"t{i}")
         engine = Skill()
         old = exam.write(engine, 8)
         engine.skill = 90
         sheet = {"old": old, "new": exam.write(engine, 8)}
-        body = {"model": good if i == 3 else {**good, "chunks": ["0" * 64]}, "parent": node.BASE, "levels": {}}
-        book.add(make_record(who, alone.network, 0, "seed", "candidate", 0, body))
-        book.add(make_record(who, alone.network, 0, "seed", "answers", 0, {"file": alone.store.add(pack(sheet))}))
+        offer = {"model": good if i >= 3 else {**good, "chunks": ["0" * 64]}, "parent": node.BASE, "levels": {}}
+        # Number 3 copies the commitment and the model of number 4.
+        sealed = identity.commitment(Identity(tmp_path / "t4").id if i == 3 else who.id, "salt", offer)
+        book.add(make_record(who, alone.network, 0, "seed", "candidate", 0, {"commit": sealed}))
+        book.add(make_record(who, alone.network, 0, "seed", "answers", 0, {"file": alone.store.add(pack(sheet)), "offer": offer, "salt": "salt"}))
     alone.choose()
-    assert alone.champion == good["sha256"] and alone.credits[who.id] == 1
+    assert alone.champion == good["sha256"] and +alone.credits == {who.id: 1}  # only the real author

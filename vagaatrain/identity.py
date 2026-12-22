@@ -90,6 +90,11 @@ def make_record(identity: Identity, network, number: int, beacon: str, kind: str
     return json.dumps({"text": text, "nonce": nonce, "sig": identity.sign(f"vagaatrain-record\n{nonce}\n{text}".encode())})
 
 
+def commitment(node: str, salt: str, offer: dict) -> str:
+    """Fixes a candidate without showing it. The node's id is inside, so copying it is useless."""
+    return hashlib.sha256(json.dumps([node, salt, offer], sort_keys=True).encode()).hexdigest()
+
+
 def record_name(raw) -> str:
     """The id of a record. It does not depend on the signature, which could be made twice."""
     return hashlib.sha256(json.loads(raw)["text"].encode()).hexdigest()
@@ -138,7 +143,7 @@ class RecordBook:
                 self.number, self.beacon, self.items, self.slots, self.count = number, beacon, {}, set(), Counter()
 
     def add(self, raw: str, now: float | None = None) -> str:
-        """Returns "new", "known", "late" or "bad"."""
+        """Returns "new", "known", "late", "early" (ask again later) or "bad"."""
         number, beacon = self.number, self.beacon
         r = read_record(raw, self.network, number, beacon)
         if r is None:
@@ -153,6 +158,9 @@ class RecordBook:
         with self.lock:
             if slot in self.slots or number != self.number:
                 return "known"
+            # Only those who handed in a candidate, which costs more work, may use room for answers.
+            if r["kind"] == "answers" and (now < n.exam_begins(number) or (r["node"], "candidate", 0) not in self.slots):
+                return "early"
             if self.count[r["kind"]] >= self.ROOM[r["kind"]] + (self.KNOWN_ROOM if self.known(r["node"]) else 0):
                 return "late"
             self.count[r["kind"]] += 1

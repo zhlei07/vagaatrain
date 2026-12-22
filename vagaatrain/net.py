@@ -28,7 +28,7 @@ MAX_REPLY = CHUNK + 1024
 MAX_CONNECTIONS = 128
 STREAMS = 8  # at once per connection
 SENDS = 64  # chunks in memory at once
-PER_CALLER = 4  # of these for one peer
+PER_CALLER = 4  # replies at once, and connections, for one peer
 PIECE, PIECE_SECONDS = 64 << 10, 5  # a peer that reads more slowly than this is cut off
 MODES = ("private", "direct", "local")  # local: loopback only and no relay, for tests
 
@@ -60,6 +60,7 @@ class Net:
         self.secret = private_file(key, lambda: secrets.token_bytes(32))
         self.links: dict[str, object] = {}
         self.open = 0
+        self.callers: dict[str, list] = {}  # caller -> [connections, semaphore]
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self.loop.run_forever, daemon=True).start()
         self._run(self._start(), 40)
@@ -146,18 +147,28 @@ class Net:
             asyncio.ensure_future(self._serve(incoming))
 
     async def _serve(self, incoming):
+        caller = None
         try:
             link = await asyncio.wait_for(self._handshake(incoming), 20)
-            caller = bytes((await _wait(link.remote_id())).to_bytes()).hex()
+            name = bytes((await _wait(link.remote_id())).to_bytes()).hex()
+            entry = self.callers.setdefault(name, [0, asyncio.Semaphore(PER_CALLER)])  # shared by all its connections
+            if entry[0] >= PER_CALLER:
+                link.close(0, b"")
+                return
+            entry[0] += 1
+            caller = name
             await _wait(link.set_max_concurrent_bi_streams(STREAMS))
-            turn = asyncio.Semaphore(PER_CALLER)
             while True:
                 stream = await asyncio.wait_for(link.accept_bi(), 300)
-                asyncio.ensure_future(self._reply(stream, caller, turn))
+                asyncio.ensure_future(self._reply(stream, caller, entry[1]))
         except Exception:  # whatever a stranger does ends only their own connection
             pass
         finally:
             self.open -= 1
+            if caller:
+                self.callers[caller][0] -= 1
+                if not self.callers[caller][0]:
+                    del self.callers[caller]
 
     @staticmethod
     async def _handshake(incoming):

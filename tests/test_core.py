@@ -108,13 +108,19 @@ class Toy:
         return [(sum(a != b for a, b in zip(x, [1, 99])), 2, 2) for x in answers]
 
 
-def test_forged_exam_answers_are_replaced_with_our_own():
+def test_forged_exam_answers_gain_nothing(monkeypatch):
+    monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "5" for x in texts])  # the model itself is always wrong
     exam = rules.Exam("t", 1)
     count = len(exam.questions)
-    assert exam.verify(Toy(), [[5, 99]] * 3 + [[1, 99]] * (count - 3), 8) == [[1, 99]] * count
-    assert exam.verify(Toy(), [[5, 99]] * count, 8) is None
+    total = lambda r: sum(r["gate"] + r["transfer"])
+    sheet = [[5, 99]] * 3 + [[1, 99]] * (count - 3)
+    assert total(exam.verify(Toy(), None, sheet, 8, True)) == 0  # three planted right answers do not count
+    assert total(exam.verify(Toy(), None, sheet, 8, False)) == 3  # but they are not in the way if they do not help
+    monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "1" for x in texts])  # the model is always right
+    assert total(exam.verify(Toy(), None, sheet, 8, False)) == count  # nor can the old model be made to look bad
+    assert exam.verify(Toy(), None, [[5, 99]] * count, 8, True) is None
     for bad in ("x", [], [[1, 99]] * (count - 1), [[]] * count, [[99, 1]] * count, [[1]] * count, [[100, 99]] * count, [[True, 99]] * count, [["1", 99]] * count):
-        assert exam.verify(Toy(), bad, 8) is None
+        assert exam.verify(Toy(), None, bad, 8, True) is None
 
 
 def test_only_fully_reproduced_text_is_trained_on(monkeypatch):

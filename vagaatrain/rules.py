@@ -120,26 +120,41 @@ class Exam:
         return engine.sample([engine.encode(self.questions[i].prompt) for i in rows], [0] * len(rows), max_new, 0)
 
     def grade(self, engine, sandbox, answers) -> dict:
-        right = tasks.grade_all(self.questions, [engine.decode(a) for a in answers], sandbox)
+        return self._split(tasks.grade_all(self.questions, [engine.decode(a) for a in answers], sandbox))
+
+    def _split(self, right: list[bool]) -> dict:
         return {"gate": right[: len(self.gate)], "transfer": right[len(self.gate) :]}
 
-    def verify(self, engine, answers, max_new: int) -> list[list[int]] | None:
-        """Make a stranger's answer sheet trustworthy.
+    def verify(self, engine, sandbox, answers, max_new: int, helps: bool) -> dict | None:
+        """Grade a stranger's answer sheet without trusting it. The model must be loaded.
 
-        Checking is much cheaper than writing. Any answer that is not exactly what the
-        loaded model would say is replaced with our own, so forging one gains nothing.
-        None if the sheet is malformed or mostly wrong.
+        helps says which result the stranger would like: right answers for the new model and
+        wrong ones for the old. Answers that differ from what the model would say and have
+        that result are written again by us, so forging gains nothing. Honest sheets differ
+        in places too, because of rounding. None if the sheet is malformed or mostly wrong.
         """
         if not valid_answers(answers, len(self.questions), engine, max_new):
             return None
-        checks = engine.check([engine.encode(q.prompt) for q in self.questions], answers, [0] * len(answers), 0)
-        odd = [i for i, (wrong, _, _) in enumerate(checks) if wrong]
+        prompts = [engine.encode(q.prompt) for q in self.questions]
+
+        def deviating(rows):
+            checks = engine.check([prompts[i] for i in rows], [answers[i] for i in rows], [0] * len(rows), 0)
+            return [i for i, (wrong, _, _) in zip(rows, checks) if wrong]
+
+        # A look at a few first, so that a forged sheet cannot use up the time for honest ones.
+        few = random.sample(range(len(answers)), min(16, len(answers)))
+        if len(deviating(few)) > 0.8 * len(few):
+            return None
+        odd = deviating(range(len(answers)))
         if len(odd) > MAX_DEVIATING * len(answers):
             return None
-        answers = list(answers)
-        for i, own in zip(odd, self.write(engine, max_new, odd) if odd else []):
-            answers[i] = own
-        return answers
+        right = tasks.grade_all(self.questions, [engine.decode(a) for a in answers], sandbox)
+        redo = [i for i in odd if right[i] == helps]
+        if redo:
+            own = self.write(engine, max_new, redo)
+            for i, good in zip(redo, tasks.grade_all([self.questions[i] for i in redo], [engine.decode(a) for a in own], sandbox)):
+                right[i] = good
+        return self._split(right)
 
 
 def share(right: list[bool]) -> float:
