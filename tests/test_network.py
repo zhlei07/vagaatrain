@@ -5,6 +5,8 @@ import threading
 import time
 import zlib
 
+from concurrent.futures import Future
+
 import pytest
 
 from vagaatrain import beacon, identity, node, rules, tasks
@@ -343,9 +345,16 @@ def test_a_stalled_reader_does_not_block_others(tmp_path):
         x.close()
 
 
+def exam_time(alone, monkeypatch):
+    """Move the clock to the moment when the answers are due."""
+    now, ahead = time.time, alone.network.answers_due(0) + 1 - time.time()
+    monkeypatch.setattr(node.time, "time", lambda: now() + ahead)
+    monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
+
+
 def test_useless_candidates_do_not_use_up_the_places(alone, monkeypatch, tmp_path):
     monkeypatch.setattr(node, "MAX_CONTENDERS", 2)
-    monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
+    exam_time(alone, monkeypatch)
     exam, book = alone.exam(), alone.book
     monkeypatch.setattr(book, "add", lambda raw: book.items.update({(r := read_record(raw, alone.network, 0, "seed"))["id"]: r}))
     good = model(alone.store, 90)["model"]
@@ -407,22 +416,60 @@ def test_a_busy_node_still_looks_for_better_models(alone, monkeypatch):
     assert looks == [4, 8]  # after three rounds without a look
 
 
-def test_missing_files_cannot_use_up_the_exam(alone, monkeypatch, tmp_path):
-    monkeypatch.setattr(alone.beacon, "at", lambda moment: "exam")
-    clock, tried = [alone.network.answers_due(0) + 1.0], []
-    monkeypatch.setattr(node.time, "time", lambda: clock[0])
+def hand_in(alone, who, offer, sheet):
+    for kind, body in (("candidate", {"commit": identity.commitment(who.id, "s", offer)}), ("answers", {"file": alone.store.add(pack(sheet)), "offer": offer, "salt": "s", "at": who.id})):
+        r = read_record(make_record(who, alone.network, 0, "seed", kind, 0, body), alone.network, 0, "seed")
+        alone.book.items[r["id"]] = r
+
+
+def test_waiting_for_strangers_does_not_delay_the_exam(alone, monkeypatch, tmp_path):
+    exam_time(alone, monkeypatch)
+    people = [Identity(tmp_path / f"m{i}") for i in range(8)]
+    real, slow = alone.download, {p.id for p in people[1:]}
 
     def download(manifest, author=None, budget=0):
-        tried.append(budget)
-        clock[0] += budget
-        raise OSError
+        if author in slow:
+            time.sleep(2)
+            raise OSError
+        return real(manifest)
 
     monkeypatch.setattr(alone, "download", download)
-    offer = {"model": model(alone.store, 90)["model"], "parent": node.BASE, "levels": {}}
-    for i in range(12):
-        who, book = Identity(tmp_path / f"m{i}"), alone.book
-        for kind, body in (("candidate", {"commit": identity.commitment(who.id, "s", offer)}), ("answers", {"file": alone.store.add(b"x"), "offer": offer, "salt": "s"})):
-            r = read_record(make_record(who, alone.network, 0, "seed", kind, 0, body), alone.network, 0, "seed")
-            book.items[r["id"]] = r
+    engine, exam = Skill(), alone.exam()
+    old = exam.write(engine, 8)
+    engine.skill = 90
+    good = {"model": model(alone.store, 90)["model"], "parent": node.BASE, "levels": {}}
+    for who in people:
+        hand_in(alone, who, good, {"old": old, "new": exam.write(engine, 8)})
+    monkeypatch.setattr(node, "MAX_CONTENDERS", 1)
+    started = time.time()
     alone.choose()
-    assert tried and sum(tried) <= alone.network.exam_seconds / 10 + 1
+    assert alone.champion == good["model"]["sha256"] and time.time() - started < 1.5
+
+
+def test_waiting_for_strangers_does_not_delay_the_checking(alone, monkeypatch, tmp_path):
+    alone.train = True
+    fast = Identity(tmp_path / "fast")
+    monkeypatch.setattr(alone, "download", lambda m, author=None, budget=0: alone.store.assemble(m) if author == fast.id else time.sleep(2))
+    for i in range(6):
+        who = fast if i == 0 else Identity(tmp_path / f"slow{i}")
+        body = {"model": node.BASE, "file": alone.store.add(pack([[1, 9]])), "at": who.id}
+        alone.book.add(make_record(who, alone.network, 0, "seed", "unit", 0, body))
+    started = time.time()
+    while (r := alone.next_unit()) is None:
+        time.sleep(0.01)
+    assert r["node"] == fast.id and time.time() - started < 1
+    monkeypatch.setattr(node, "MAX_FAILED_STRANGERS", 1)
+    alone.background.jobs[r["id"]] = Future()
+    alone.background.jobs[r["id"]].set_exception(OSError())
+    alone.check_unit(r)
+    assert not alone.strikes[fast.id] and len(alone.units_to_check()) == 5  # missing files cost us nothing
+
+
+def test_slow_offers_do_not_hide_a_good_one(alone, monkeypatch):
+    good, real = model(alone.store, 90), alone.download
+    monkeypatch.setattr(alone, "download", lambda m, author=None, budget=0: time.sleep(3) if (author or "").startswith("slow") else real(m))
+    object.__setattr__(alone.network, "sample_seconds", 10)
+    alone.heads = {f"slow{i}": {"model": {**good["model"], "sha256": f"{i:064}"}} for i in range(5)} | {"good": good}
+    started = time.time()
+    alone.catch_up()
+    assert alone.champion == good["model"]["sha256"] and time.time() - started < 2.5
