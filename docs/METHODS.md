@@ -35,7 +35,7 @@
 
 ---
 
-**English summary.** With equal computing time, "answer, verify, train on what is correct" beat evolution strategies by a wide margin on a 0.5B model. With two computers, pooling the answers and adding up separately trained changes were indistinguishable; we keep pooling, because answers are small and can be checked. One computer training continuously still beat two that add up their changes for the same total compute. Averaging two models dilutes progress; adding them helped no more than doubling one of them. Packing changes into 4 bits per number cost nothing measurable. No method improved subjects that were never practised: the narrow range of tasks is the current bottleneck. Small model, minutes of training, one to three repeats.
+**English summary.** With equal computing time, "answer, verify, train on what is correct" beat evolution strategies by a wide margin on a 0.5B model. With two computers, pooling the answers and adding up separately trained changes were indistinguishable; we keep pooling, because answers are small and can be checked. One computer training continuously still beat two that add up their changes for the same total compute. Averaging two models dilutes progress; adding them helped no more than doubling one of them. Packing changes into 4 bits per number cost nothing measurable. No method improved subjects that were never practised. Small model, minutes of training, one to three repeats. Later tests: eight kinds of practice questions instead of four did not help, and a 1.5B model trained the same way did much better on our own questions (64 to 84) but not on HumanEval and MBPP together (67.0 to 67.4, p=0.70, five runs, criterion fixed in advance).
 
 ## 增加题目种类有用吗？（2026-12-23，结果是没有）
 
@@ -52,4 +52,49 @@
 
 练什么就提高什么，新题库没有带来更广的进步，所以没有采用。
 
-6 次训练合起来与原始模型比：HumanEval +5.0 分（95% 区间 +0.3 到 +9.8，p=0.047），MBPP +1.8（−1.0 到 +4.8，p=0.23），没练过的旧科目 +0.2，表格题 −1.4。我们同时看了 4 项，只有一项勉强过线，**不能据此说模型变聪明了**。下一步用 1.5B 模型和事先写定的标准再测。
+6 次训练合起来与原始模型比：HumanEval +5.0 分（95% 区间 +0.3 到 +9.8，p=0.047），MBPP +1.8（−1.0 到 +4.8，p=0.23），没练过的旧科目 +0.2，表格题 −1.4。我们同时看了 4 项，只有一项勉强过线，**不能据此说模型变聪明了**。之后用 1.5B 模型和事先写定的标准再测，见下一节。
+
+## 换成 1.5B 模型有用吗？（2026-12-23，结果是没有）
+
+看到任何成绩之前就写定的标准：Qwen2.5-Coder-1.5B-Instruct，原来的 4 类练习题，训练 5 次，每次约 25 分钟；HumanEval 和 MBPP 合计 591 题，5 次平均与原始模型比，双侧符号翻转检验（20000 次），有提升且 p<0.05 才算"变聪明了"。其他考试只作描述，不增减次数。
+
+| 考试 | 题数 | 训练前 | 5 次平均 | 变化（95% 区间） | p | 5 次各自成绩 |
+|---|---|---|---|---|---|---|
+| **HumanEval + MBPP（判定标准）** | 591 | 67.0 | 67.4 | **+0.4（−1.6 到 +2.5）** | **0.70** | 67.7 / 67.0 / 67.7 / 68.5 / 66.3 |
+| HumanEval | 164 | 70.1 | 70.7 | +0.6（−3.3 到 +4.5） | 0.80 | 71.3 / 67.7 / 72.6 / 73.2 / 68.9 |
+| MBPP | 427 | 65.8 | 66.2 | +0.4（−2.0 到 +2.8） | 0.79 | 66.3 / 66.7 / 65.8 / 66.7 / 65.3 |
+| 练习题 | 280 | 64.3 | 84.1 | +19.9（15.4 到 24.6） | <0.001 | 83.6 / 85.0 / 85.4 / 79.6 / 87.1 |
+| 另 4 类没练过的编程题 | 160 | 72.5 | 77.5 | +5.0（0.5 到 9.8） | 0.041 | 73.8 / 81.2 / 78.8 / 78.1 / 75.6 |
+| 没练过的旧科目 | 210 | 19.0 | 25.1 | +6.1（2.5 到 9.6） | 0.001 | 22.9 / 22.4 / 42.9 / 20.5 / 17.1 |
+| 没练过的表格题 | 70 | 84.3 | 84.3 | 0（−4.3 到 +4.9） | 1.0 | 84.3 / 82.9 / 85.7 / 84.3 / 84.3 |
+
+**没有达到标准。** 练习题进步很大，公开题没有。这不能证明完全没有效果，但若有，很可能不超过 2.5 分。
+
+"没练过的旧科目"的提升主要来自第 3 次训练：它的加减乘除题从 30% 变成 95.7%，其他 4 次没有这种变化，去掉它只剩 +1.7。检验按题目计算，没有计入各次训练之间的差别，所以这个 p 值不可信。原始 1.5B 在这类题上有 54 题（共 70）先写一段程序，再凭空写出"运行结果"，其中只对 6 题；直接分步计算的 16 题对了 14 题。第 3 次训练可能只是改掉了这个习惯，但模型没有保存，无法确认。
+
+原计划的第 3、4 次在另一台电脑上运行，因内存不足在得出任何成绩之前停止，改在同一台电脑上从头运行。
+
+### 顺带发现的考试缺陷：答案被截断
+
+我们自己的题每题最多写 256 个 token，公开题 400 个。购物计算题（`shop`）远远不够：
+
+| 原始模型 | `shop`，上限 256 | 没写完 | `shop`，上限 1024 |
+|---|---|---|---|
+| 0.5B | 14/70 | 64/70 | 23/70 |
+| 1.5B | 6/70 | 68/70 | 39/70 |
+
+（0.5B 的两次重考相差 1 题。）所以以前公布的"没练过的科目"分数偏低，也不太可靠。1.5B 的公开题只有 5 题被截断，上面的结论不受影响。
+
+0.5B 的 HumanEval 有 15 题被截断，这可能让"答案变短"看起来像"变聪明"。我们把 README 里 5 次实验的模型都用 1024 的上限重考了一次：
+
+| 考试 | 上限 | 训练前 | 实验 1 | 实验 2 | 实验 3 | 实验 4 | 实验 5 |
+|---|---|---|---|---|---|---|---|
+| HumanEval | 400 | 53.0 | 60.4 | 58.5 | 57.9 | 61.0 | 54.9 |
+| HumanEval | 1024 | 55.5 | 62.2 | 60.4 | 59.8 | 62.8 | 59.1 |
+| MBPP | 400 或 1024 | 46.1 | 48.5 | 49.6 | 47.1 | 50.4 | 47.1 |
+
+提升的幅度基本不变：HumanEval 平均 +5.5 变为 +5.4。但用新上限，单次显著的只剩实验 1 和 4（单侧 p=0.017 和 0.014），实验 2 变为 0.067。5 次平均、两套公开题合计 +3.2 分（0.9 到 5.5，p=0.008）；这是事后计算的，不是事先定的标准。
+
+现在的成绩报告（`vagaatrain exam`）和 `scripts/methods.py` 已改用 1024，并加入 MBPP。**网络里决定是否发布的考试仍是 256**：改它需要新的协议版本，并重新安排时间，留到下一版协议。
+
+用 `scripts/compare_runs.py` 可以算出上面的平均值、区间和 p 值。本节的 1.5B 成绩是用旧上限考的。

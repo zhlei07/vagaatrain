@@ -64,7 +64,8 @@ def report(home: Path, per_level: int = 14, device=None) -> dict:
         engine.load_adapter(adapter)
         for exam, families in (("trained", tasks.TRAIN_FAMILIES), ("transfer", tasks.TRANSFER_FAMILIES)):
             questions = tasks.exam("final", families, per_level)
-            answers = engine.sample([engine.encode(q.prompt) for q in questions], [0] * len(questions), 256, 0)
+            answers = engine.sample([engine.encode(q.prompt) for q in questions], [0] * len(questions), benchmark.MAX_NEW, 0)
             out.setdefault(exam, {})[name] = tasks.grade_all(questions, [engine.decode(a) for a in answers], sandbox)
         out.setdefault("humaneval", {})[name] = benchmark.humaneval(engine, sandbox)
+        out.setdefault("mbpp", {})[name] = benchmark.mbpp(engine, sandbox)
     return {k: {"before": share(v["before"]), "after": share(v["after"]), "n": len(v["after"]), "p": round(compare(v["before"], v["after"]), 5)} for k, v in out.items()}

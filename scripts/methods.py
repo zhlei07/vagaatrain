@@ -13,6 +13,7 @@ Every result is a file with one true/false per exam question, so methods can be 
 
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -26,7 +27,11 @@ from vagaatrain.engine import Engine
 from vagaatrain.network import Network
 from vagaatrain.sandbox import Sandbox
 
-n = Network(start=0)
+MODELS = {"0.5B": ("Qwen/Qwen2.5-Coder-0.5B-Instruct", "ea3f2471cf1b1f0db85067f1ef93848e38e88c25"),
+          "1.5B": ("Qwen/Qwen2.5-Coder-1.5B-Instruct", "2e1fd397ee46e1388853d2af2c993145b0f1098a")}
+model, revision = MODELS[os.environ.get("MODEL", "0.5B")]
+n = Network(start=0, model=model, revision=revision)
+PARTS = {"gate": (list(tasks.TRAIN_FAMILIES), 14), "transfer": (list(tasks.TRANSFER_FAMILIES), 14)}
 
 
 def get(e):
@@ -40,8 +45,13 @@ def put(e, state):
 
 
 def evaluate(e, box, name, out, **about):
-    t, exam = time.time(), rules.Exam("methods-final", n.per_level)
-    r = exam.grade(e, box, exam.write(e, n.max_new)) | {"humaneval": benchmark.humaneval(e, box)}
+    t, r = time.time(), {}
+    for part, (families, per_level) in PARTS.items():
+        qs = tasks.exam("gate-methods-final", families, per_level)
+        answers = e.sample([e.encode(q.prompt) for q in qs], [0] * len(qs), benchmark.MAX_NEW, 0)
+        r[part] = tasks.grade_all(qs, [e.decode(o) for o in answers], box)
+        print("  ", part, {f: round(sum(x for x, q in zip(r[part], qs) if q.family == f) / per_level / 5, 3) for f in families}, flush=True)
+    r |= {"humaneval": benchmark.humaneval(e, box), "mbpp": benchmark.mbpp(e, box)}
     e.release()
     (Path(out) / f"{name}.json").write_text(json.dumps(r | {"about": about}))
     print(name, {k: round(sum(v) / len(v), 4) for k, v in r.items()}, about, f"exam took {time.time() - t:.0f}s", flush=True)

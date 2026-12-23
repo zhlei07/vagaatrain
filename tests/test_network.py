@@ -236,7 +236,7 @@ class Forger(Node):
 def test_a_network_without_a_server(tmp_path, quick, monkeypatch):
     monkeypatch.setattr(node, "MARGIN", 0.5)
     monkeypatch.setattr(tasks, "grade_all", lambda t, texts, _: [x == "right" for x in texts])
-    n = Network(start=int(time.time()) + 2, sample_seconds=4, train_seconds=3, exam_seconds=6, items=4, samples=2, units=3, pow_bits=0, per_level=4, beacon="test")
+    n = Network(start=int(time.time()) + 2, sample_seconds=6, train_seconds=4, exam_seconds=8, items=4, samples=2, units=3, pow_bits=0, per_level=4, beacon="test")
 
     def make(kind, name, peers=(), train=False):
         return kind(n, tmp_path / name, peers, "local", train=train, engine=Skill(), sandbox=object())
@@ -459,7 +459,8 @@ def hand_in(alone, who, offer, sheet):
 
 def test_waiting_for_strangers_does_not_delay_the_exam(alone, monkeypatch, tmp_path):
     exam_time(alone, monkeypatch)
-    people = [Identity(tmp_path / f"m{i}") for i in range(8)]
+    free = node.Background.WORKERS - node.Background.RESERVED  # more strangers than this have to queue, in a random order
+    people = [Identity(tmp_path / f"m{i}") for i in range(free)]
     real, slow = alone.download, {p.id for p in people[1:]}
 
     def download(manifest, author=None, budget=0):
@@ -507,7 +508,7 @@ def test_waiting_for_strangers_does_not_delay_the_checking(alone, monkeypatch, t
 def test_slow_offers_do_not_hide_a_good_one(alone, monkeypatch):
     good, real = model(alone.store, 90), alone.download
     monkeypatch.setattr(alone, "download", lambda m, author=None, budget=0: time.sleep(3) if (author or "").startswith("slow") else real(m))
-    object.__setattr__(alone.network, "sample_seconds", 10)
+    object.__setattr__(alone.network, "sample_seconds", 5)
     alone.heads = {f"slow{i}": {"model": {**good["model"], "sha256": f"{i:064}"}} for i in range(5)} | {"good": good}
     started = time.time()
     alone.catch_up()

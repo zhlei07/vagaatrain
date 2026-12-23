@@ -43,6 +43,8 @@ A unit below 0.9 is rejected, and after two rejections a node is ignored.
 
 All experiments used Qwen2.5-Coder-0.5B and took 30 to 60 minutes. Experiments 1 to 4 ran on one Mac. For a comparison of training methods, including evolution strategies, merging and compression, see [docs/METHODS.md](docs/METHODS.md).
 
+**Latest result (2026-12-23): a 1.5B model did not get smarter.** With the criterion fixed in advance and five training runs, our own practice questions rose from 64.3% to 84.1%, but two public coding benchmarks together only went from 67.0% to 67.4% (p=0.70). The small gain of the 0.5B model survives a re-grading with longer answers allowed (HumanEval about +5 points on average). The tables below used the old answer limit, which makes the scores of families never trained on too low. [All data](docs/METHODS.md).
+
 **Experiment 5, two real computers across a public relay, two rounds**, about 32 minutes. An M5 Pro and an M3 Max, both training, with real public randomness and the default private mode.
 
 | Exam | Before | After | p |
