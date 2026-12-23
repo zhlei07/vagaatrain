@@ -4,10 +4,12 @@ import hashlib
 import random
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CHUNK = 1 << 20
+CHUNK = 256 << 10  # small enough to finish in time over a public relay, which may give us only 60 KB/s
+TRIES = 3  # failed requests before we give up on a source
 BUDGET = 300  # seconds for one file
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -68,14 +70,15 @@ def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = 
 
     ask(source, digest) returns bytes, None if the source does not have the chunk, or
     raises OSError. Every chunk is checked by its hash, so a bad source can waste one
-    request but cannot alter the file. It is dropped after its first bad chunk.
+    request but cannot alter the file. It is dropped after its first bad chunk, or when it
+    fails repeatedly: one timeout is normal on a slow connection.
     """
-    stats, dropped, end = {"chunks": 0, "bad": 0}, set(), time.monotonic() + budget
+    stats, dropped, failed, end = {"chunks": 0, "bad": 0}, set(), Counter(), time.monotonic() + budget
 
     def one(digest: str):
         if store.get(digest) is not None:
             return
-        for source in random.sample(sources, len(sources)):
+        for source in random.sample(sources, len(sources)) * TRIES:
             if source in dropped:
                 continue
             if time.monotonic() > end:
@@ -83,7 +86,9 @@ def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = 
             try:
                 data = ask(source, digest)
             except OSError:
-                dropped.add(source)
+                failed[source] += 1
+                if failed[source] >= TRIES:
+                    dropped.add(source)
                 continue
             if data is None:
                 continue

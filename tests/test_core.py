@@ -145,3 +145,47 @@ def test_levels_follow_the_pass_rate():
 
     levels, _ = rules.next_levels({"trace": 2, "repair": 2, "write_list": 2, "write_text": 5}, s("trace", 9) + s("repair", 0) + s("write_list", 4) + s("write_text", 10))
     assert levels == {"trace": 3, "repair": 1, "write_list": 2, "write_text": 5}
+
+
+def test_packed_models():
+    import torch
+    from safetensors.torch import load, save
+    from vagaatrain.engine import ROW, pack_change, unpack_change
+
+    change = {"a": torch.randn(3, ROW) * 0.01, "b": torch.randn(5, 7), "zero": torch.zeros(9)}
+    shapes, start = {k: v.shape for k, v in change.items()}, "ab" * 32
+    data = pack_change(change, start)
+    assert len(data) < 5 * ROW * 0.52 + 2000
+    back = unpack_change(data, shapes, start)
+    for k, v in change.items():
+        assert back[k].shape == v.shape and (back[k] - v).abs().max() <= v.abs().max() / 14 + 1e-9
+    assert unpack_change(pack_change(back, start), shapes, start)["b"].allclose(back["b"])  # packing again changes nothing
+    bad = load(data)
+    for x, begin in ((data, "cd" * 32), (save({**bad, "extra": bad["start"].clone()}), start), (save({**bad, "a|step": bad["a|step"][:1]}), start), (save({**bad, "a|step": bad["a|step"].double()}), start)):
+        with pytest.raises(ValueError):
+            unpack_change(x, shapes, begin)
+
+
+def test_loading_a_model_leaves_the_public_start_alone(tmp_path):
+    """On a processor, .cpu() and .float() do not copy, so the start could share memory with the model."""
+    import torch
+    from types import SimpleNamespace
+    from vagaatrain import engine
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    small = Qwen2ForCausalLM(Qwen2Config(vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2))
+    small.save_pretrained(tmp_path)
+    real, engine.AutoTokenizer = engine.AutoTokenizer, SimpleNamespace(from_pretrained=lambda *_, **__: SimpleNamespace(convert_tokens_to_ids=lambda _: 1, eos_token_id=1))
+    try:
+        e = engine.Engine(str(tmp_path), device="cpu", rank=4)
+    finally:
+        engine.AutoTokenizer = real
+    before = {k: v.clone() for k, v in e.start.items()}
+    model = engine.pack_change({k: torch.randn_like(v) for k, v in e.start.items()}, e.start_hash)
+    e.load_adapter(model)
+    assert all(torch.equal(before[k], v) for k, v in e.start.items())
+    shapes = {k: v.shape for k, v in e.start.items()}
+    want, got = (engine.unpack_change(x, shapes, e.start_hash) for x in (model, e.export_adapter()))
+    assert all(want[k].allclose(got[k], atol=1e-5) for k in want)
+    e.load_adapter(e.base_adapter())
+    assert all(torch.equal(before[k], v) for k, v in engine.get_peft_model_state_dict(e.peft).items())

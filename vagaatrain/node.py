@@ -472,7 +472,7 @@ class Node:
             raise ValueError("not the model it committed to")
         if not self.fits(offer.get("model")) or not is_manifest(sheet.get("file"), limit):
             raise ValueError("bad manifest")
-        end = time.time() + n.exam_seconds / 10
+        end = time.time() + n.exam_seconds / 5
         data = self.download(sheet["file"], sheet.get("at"), end - time.time())
         # Always look at this author's own chunk list. Someone could combine the hash of a good
         # model with a broken list, which would only show when we adopt it.

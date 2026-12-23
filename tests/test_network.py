@@ -74,7 +74,7 @@ def test_records(tmp_path, monkeypatch):
     assert r["node"] == me.id and r["body"] == {"x": 1}
     outer = json.loads(raw)
     changed = {**outer, "text": outer["text"].replace('"index": 3', '"index": 4')}
-    lazy = next({**outer, "nonce": i} for i in range(99) if not identity.worked(outer["text"], i, 2))
+    lazy = next({**outer, "nonce": i} for i in range(99) if not identity.worked(identity.ticket(n, 0, "r", "unit", 3, me.public), i, 2 + identity.KINDS["unit"]))
     lazy["sig"] = me.sign(f"vagaatrain-record\n{lazy['nonce']}\n{lazy['text']}".encode())
     for bad in (json.dumps(changed), json.dumps(lazy), json.dumps({**outer, "more": 1}), "[]", "{}", "", "[" * 9000, "x" * 99999):
         assert read_record(bad, n, 0, "r") is None
@@ -114,6 +114,20 @@ def test_download_survives_corrupt_and_dead_peers(tmp_path):
         fetch(BlobStore(tmp_path / "x"), manifest, ["dead", "evil", "empty"], ask)
     (tmp_path / "secret").write_text("x")
     assert good.get("../secret") is None and good.get(None) is None
+
+
+def test_download_over_a_slow_relay(tmp_path):
+    """The only source times out now and then. That must not end the download."""
+    good, calls = BlobStore(tmp_path / "good"), []
+    manifest = good.add(b"".join(bytes([i]) * CHUNK for i in range(6)))
+
+    def ask(_, digest):
+        calls.append(digest)
+        if len(calls) in (1, 4):
+            raise OSError("timeout")
+        return good.get(digest)
+
+    assert fetch(BlobStore(tmp_path / "mine"), manifest, ["author"], ask)["chunks"] == 6 and len(calls) == 8
 
 
 def test_encrypted_requests(tmp_path):

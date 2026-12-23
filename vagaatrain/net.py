@@ -24,12 +24,12 @@ from .blobs import CHUNK
 from .identity import MAX_RECORD, private_file
 
 MAX_REQUEST = 8 << 10
-MAX_REPLY = CHUNK + 1024
+MAX_REPLY = max(CHUNK, 16 * MAX_RECORD) + 1024  # one chunk, or a batch of records
 MAX_CONNECTIONS = 128
 STREAMS = 8  # at once per connection
 SENDS = 64  # chunks in memory at once
 PER_CALLER = 4  # replies at once, and connections, for one peer
-PIECE, PIECE_SECONDS = 64 << 10, 5  # a peer that reads more slowly than this is cut off
+PIECE, PIECE_SECONDS = 16 << 10, 5  # a peer that reads more slowly than this is cut off
 MODES = ("private", "direct", "local")  # local: loopback only and no relay, for tests
 
 
@@ -194,5 +194,3 @@ class Net:
         except OSError:
             pass
 
-
-assert MAX_RECORD * 16 < MAX_REPLY  # a reply can hold a batch of records
