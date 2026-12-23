@@ -1,17 +1,19 @@
 """Stage 1 of docs/SWARM-MODEL.md: two computers, each with half of a model.
 
-  split_model.py serve KEY MODE            holds the last layers; prints its address
+  split_model.py id KEY                    prints the public name that belongs to a key file
+  split_model.py serve KEY MODE CALLER     holds the last layers for the one computer with that name; prints its address
   split_model.py ask KEY MODE ADDRESS      holds the first layers, answers questions, reports speed
   split_model.py whole                     the same questions with the whole model here, for comparison
 
 MODE is local, direct or private (see vagaatrain/net.py). MODEL=0.5B or 1.5B. Each side
-reads only its own layers from disk. An experiment: it limits what a caller
-can use, but anyone who knows the address may use it.
+reads only its own layers from disk. An experiment for two computers that
+trust each other.
 """
 
 import asyncio
 import json
 import os
+import re
 import struct
 import sys
 import time
@@ -31,7 +33,7 @@ MODELS = {"0.5B": ("Qwen/Qwen2.5-Coder-0.5B-Instruct", "ea3f2471cf1b1f0db85067f1
 NAME, REVISION = MODELS[os.environ.get("MODEL", "0.5B")]
 MAX_NEW, TEMPERATURE = 128, 0.8
 MAX_HEAD, MAX_ROWS, MAX_WIDTH, PATIENCE = 16 << 10, 64, 2048, 120  # what one stream may ask for
-BATCHES, LIFETIME, PINGS = 4, 600, 20  # streams served at once for everybody, seconds and pings for each
+BATCHES, LIFETIME, PINGS = 4, 600, 20  # streams served at once, seconds and pings for each
 
 
 class Part:
@@ -149,12 +151,16 @@ def unpack(data, shape, device):
 class Server(Net):
     """Only the reply is different: limits on callers, connections and streams stay those of Net."""
 
-    def __init__(self, *args):
-        self.batches = asyncio.Semaphore(BATCHES)
+    def __init__(self, *args, only: str):
+        if not re.fullmatch(r"[0-9a-f]{64}", only):
+            raise ValueError("name the one computer that may use this")
+        self.only, self.batches = only, asyncio.Semaphore(BATCHES)
         super().__init__(*args)
 
     async def _reply(self, stream, caller, turn):
         """A stream holds its place, and its memory, until it ends. It cannot last longer than LIFETIME."""
+        if caller != self.only:  # names are free, so limits alone could not stop strangers from taking every place
+            return
         try:
             async with asyncio.timeout(LIFETIME):
                 async with turn, self.batches:
@@ -246,11 +252,14 @@ def match(a, b):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "id":
+        print(Net("5a" * 32, Path(sys.argv[2]), None, "local").id, flush=True)
+        os._exit(0)
     kind, share = sys.argv[1], float(os.environ.get("SHARE", 0.5))
     part = Part(1 if kind == "whole" else share, kind != "serve")
     print(f"# {NAME} layers {part.span[0]}-{part.span[1] - 1}, {part.bytes / 1e9:.2f} GB on {part.device}", flush=True)
     if kind == "serve":
-        net = Server("5a" * 32, Path(sys.argv[2]), None, sys.argv[3])
+        net = Server("5a" * 32, Path(sys.argv[2]), None, sys.argv[3], only=sys.argv[4])
         print(net.address, flush=True)
         time.sleep(float(os.environ.get("SECONDS_UP", 600)))
         os._exit(0)

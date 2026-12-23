@@ -86,6 +86,7 @@ def server(monkeypatch):
     model = type("Model", (), {"config": type("Config", (), {"hidden_size": 8})})
     monkeypatch.setattr(sm, "part", type("Part", (), {"model": model}), raising=False)
     s = sm.Server.__new__(sm.Server)
+    s.only = "x"
     s.batches = asyncio.Semaphore(sm.BATCHES)
     return s
 
@@ -115,3 +116,15 @@ def test_a_stream_waits_for_a_place_before_anything_is_read(server, callers):
 
     first, second = asyncio.run(go())
     assert first == [1] * 4 + [0] * 5 and second == [1] * 5 + [0] * 4
+
+
+def test_strangers_get_nothing_and_take_no_place(server, tmp_path):
+    async def go():
+        strangers = [Talk(b'{"ping": 1}') for _ in range(20)]
+        await asyncio.wait_for(asyncio.gather(*(server._reply(x, f"stranger{i}", asyncio.Semaphore(4)) for i, x in enumerate(strangers))), 1)
+        return strangers, server.batches._value
+
+    strangers, places = asyncio.run(go())
+    assert not any(x.sent for x in strangers) and all(x.data for x in strangers) and places == sm.BATCHES
+    with pytest.raises(ValueError):
+        sm.Server("5a" * 32, tmp_path / "key", None, "local", only="")
