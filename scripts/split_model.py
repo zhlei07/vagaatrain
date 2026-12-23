@@ -31,6 +31,7 @@ MODELS = {"0.5B": ("Qwen/Qwen2.5-Coder-0.5B-Instruct", "ea3f2471cf1b1f0db85067f1
 NAME, REVISION = MODELS[os.environ.get("MODEL", "0.5B")]
 MAX_NEW, TEMPERATURE = 128, 0.8
 MAX_HEAD, MAX_ROWS, MAX_WIDTH, PATIENCE = 16 << 10, 64, 2048, 120  # what one stream may ask for
+BATCHES, LIFETIME, PINGS = 4, 600, 20  # streams served at once for everybody, seconds and pings for each
 
 
 class Part:
@@ -148,26 +149,37 @@ def unpack(data, shape, device):
 class Server(Net):
     """Only the reply is different: limits on callers, connections and streams stay those of Net."""
 
+    def __init__(self, *args):
+        self.batches = asyncio.Semaphore(BATCHES)
+        super().__init__(*args)
+
     async def _reply(self, stream, caller, turn):
+        """A stream holds its place, and its memory, until it ends. It cannot last longer than LIFETIME."""
         try:
-            batch, hidden = None, part.model.config.hidden_size
-            while True:
-                async with asyncio.timeout(PATIENCE):
-                    head, data = await receive(stream, 2 * MAX_ROWS * MAX_WIDTH * hidden if batch is None else 2 * MAX_ROWS * hidden)
-                if head == {"ping": 1} and not data:
-                    await asyncio.wait_for(send(stream, {}), PATIENCE)
-                    continue
-                shape = check(head, len(data), hidden, batch and len(batch.mask), batch.step if batch else 0)
-                if batch is None:
-                    batch = Batch(part.device, head["widths"], head["width"], head["seeds"])
-                else:
-                    batch.next(head.get("keep"))
-                t = time.perf_counter()
-                out = part.token(part.run(unpack(data, shape, part.device), batch.mask, batch.pos, batch.cache), batch.seeds, batch.step).tolist()
-                await asyncio.wait_for(send(stream, {"tokens": out, "busy": time.perf_counter() - t}), PATIENCE)
+            async with asyncio.timeout(LIFETIME):
+                async with turn, self.batches:
+                    await self._work(stream)
         except Exception as e:  # the other side is finished, or misbehaved: only its own stream ends
             if isinstance(e, ValueError):
                 print("refused:", str(e)[:100], flush=True)
+
+    async def _work(self, stream):
+        batch, pings, hidden = None, 0, part.model.config.hidden_size
+        while True:
+            async with asyncio.timeout(PATIENCE):
+                head, data = await receive(stream, 2 * MAX_ROWS * MAX_WIDTH * hidden if batch is None else 2 * MAX_ROWS * hidden)
+            if batch is None and pings < PINGS and head == {"ping": 1} and not data:
+                pings += 1
+                await asyncio.wait_for(send(stream, {}), PATIENCE)
+                continue
+            shape = check(head, len(data), hidden, batch and len(batch.mask), batch.step if batch else 0)
+            if batch is None:
+                batch = Batch(part.device, head["widths"], head["width"], head["seeds"])
+            else:
+                batch.next(head.get("keep"))
+            t = time.perf_counter()
+            out = part.token(part.run(unpack(data, shape, part.device), batch.mask, batch.pos, batch.cache), batch.seeds, batch.step).tolist()
+            await asyncio.wait_for(send(stream, {"tokens": out, "busy": time.perf_counter() - t}), PATIENCE)
 
 
 async def answer(part, ids, seeds, stream, eos, stats):
@@ -201,6 +213,8 @@ async def answer(part, ids, seeds, stream, eos, stats):
         live, out = [live[j] for j in going], [out[j] for j in going]
         x = torch.tensor(out, device=part.device)[:, None]
         b.next(keep)
+    if stream is not None:
+        await stream.send().finish()  # gives the place back
     return rows
 
 
@@ -221,6 +235,7 @@ async def ping(link):
         await send(stream, {"ping": 1})
         await receive(stream)
         times.append(time.perf_counter() - t)
+    await stream.send().finish()  # gives the place back
     return sorted(times)[len(times) // 2]
 
 

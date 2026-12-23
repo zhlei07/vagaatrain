@@ -58,3 +58,60 @@ def test_sizes_are_checked_before_reading(sizes):
 
 def test_the_limits_of_the_network_layer_still_apply():
     assert sm.Server._serve is Net._serve and sm.Server._accept is Net._accept
+
+
+class Talk:
+    """A stream on which the other side sends the given messages and then says nothing."""
+
+    def __init__(self, *messages):
+        self.data, self.sent = b"".join(struct.pack("<II", len(m), 0) + m for m in messages), 0
+
+    def recv(self):
+        return self
+
+    send = recv
+
+    async def read_exact(self, n):
+        if len(self.data) < n:
+            await asyncio.sleep(3600)
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+
+    async def write_all(self, data):
+        self.sent += 1
+
+
+@pytest.fixture
+def server(monkeypatch):
+    model = type("Model", (), {"config": type("Config", (), {"hidden_size": 8})})
+    monkeypatch.setattr(sm, "part", type("Part", (), {"model": model}), raising=False)
+    s = sm.Server.__new__(sm.Server)
+    s.batches = asyncio.Semaphore(sm.BATCHES)
+    return s
+
+
+def test_pings_do_not_keep_a_stream_alive(server, monkeypatch):
+    stream = Talk(*[b'{"ping": 1}'] * 1000)
+    asyncio.run(asyncio.wait_for(server._reply(stream, "x", asyncio.Semaphore(4)), 5))
+    assert stream.sent == sm.PINGS  # the next one was refused
+    monkeypatch.setattr(sm, "LIFETIME", 0.1)
+    asyncio.run(asyncio.wait_for(server._reply(Talk(b'{"ping": 1}'), "x", asyncio.Semaphore(4)), 5))
+
+
+@pytest.mark.parametrize("callers", [1, 9])
+def test_a_stream_waits_for_a_place_before_anything_is_read(server, callers):
+    async def go():
+        turns = [asyncio.Semaphore(sm.BATCHES) for _ in range(callers)]
+        streams = [Talk(b'{"ping": 1}') for _ in range(9)]
+        jobs = [asyncio.ensure_future(server._reply(x, "x", turns[i % callers])) for i, x in enumerate(streams)]
+        await asyncio.sleep(0.05)
+        first = [x.sent for x in streams]
+        jobs[0].cancel()
+        await asyncio.sleep(0.05)
+        second = [x.sent for x in streams]
+        for j in jobs:
+            j.cancel()
+        return first, second
+
+    first, second = asyncio.run(go())
+    assert first == [1] * 4 + [0] * 5 and second == [1] * 5 + [0] * 4
