@@ -37,7 +37,17 @@ Qwen2.5-0.5B, small samples, counting only tokens the model was unsure of:
 
 A unit below 0.9 is rejected, and after two rejections a node is ignored.
 
-All experiments used Qwen2.5-Coder-0.5B on one Mac and took 35 to 60 minutes.
+All experiments used Qwen2.5-Coder-0.5B and took 30 to 60 minutes. Experiments 1 to 4 ran on one Mac. For a comparison of training methods, including evolution strategies, merging and compression, see [docs/METHODS.md](docs/METHODS.md).
+
+**Experiment 5, two real computers across a public relay, two rounds**, about 32 minutes. An M5 Pro and an M3 Max, both training, with real public randomness and the default private mode.
+
+| Exam | Before | After | p |
+|---|---|---|---|
+| HumanEval (164) | 53.0% | 54.9% | 0.33 (not significant) |
+| Trained families, fixed exam (280) | 41.1% | **65.7%** | <0.001 |
+| Families never trained on (210) | 35.2% | 38.6% | 0.13 (not significant) |
+
+The computers checked each other's samples (about 99% match) and downloaded and examined each other's models. In round one the two candidates were one question apart, and small numerical differences made the computers choose differently; in round two they chose the same model again. A first attempt had failed: public relays give each connection about 62 KB/s, so the models did not arrive in time. Models are now packed into 4 bits per number (17.6 MB to 4.7 MB) and sent in smaller chunks.
 
 **Experiment 4, after fixing the missed deadlines, three rounds**, about 35 minutes, with the same kinds of nodes as experiment 2. Scores are those of the honest node that did no training.
 
@@ -114,7 +124,8 @@ What exists today is bounded self-improvement: the model trains on its own verif
 ## Known gaps
 
 - Nobody can be stopped from returning with a new identity. It is made pointless instead: there are no votes, all work is checked, and every record costs computation.
-- Relays see IP addresses. The default ones are a free, rate-limited service run by the makers of [iroh](https://github.com/n0-computer/iroh); use `--relay` for your own.
+- Relays see IP addresses. The default ones are a free service, limited to about 62 KB/s per connection, run by the makers of [iroh](https://github.com/n0-computer/iroh); use `--relay` for your own.
+- The range of tasks is narrow: subjects that were never practised mostly did not improve significantly.
 - Tested with a handful of nodes on Apple Silicon only. CUDA, Windows and larger networks are untested.
 - Machines without a GPU may be too slow to check the exams.
 - The exam cannot find hidden backdoors, or skills that it does not cover.

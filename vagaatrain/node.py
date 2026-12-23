@@ -551,7 +551,7 @@ class Node:
         picks += [x for x in heads if x not in picks and x[1]["model"]["sha256"] in names][: 8 - len(picks)]
         if not picks:
             return
-        budget, pool = self.network.sample_seconds / 10, ThreadPoolExecutor(len(picks))
+        budget, pool = self.network.sample_seconds / 5, ThreadPoolExecutor(len(picks))
         jobs = {pool.submit(self.download, head["model"], peer, budget): (peer, head) for peer, head in picks}
         done, late = wait(jobs, timeout=budget)
         pool.shutdown(wait=False, cancel_futures=True)
