@@ -24,6 +24,10 @@ Early P2P software such as Vagaa, eMule and BitTorrent showed that ordinary peop
 
 The exams are mostly coding: writing functions, repairing bugs and tracing programs, all generated at random and graded on hidden inputs. Some families are never trained on, which shows whether gains transfer or are only drill. HumanEval is reported as an outside yardstick.
 
+## Models too large for one computer
+
+The long-term goal is for the network to hold them together. Every computer keeps the full "DNA" (rules, code and a map of the model), a small model that works alone, and a few layers of the large one. Lost copies are replaced automatically. This is a design; a first test with two computers is under way. See [docs/SWARM-MODEL.md](docs/SWARM-MODEL.md).
+
 ## Early measurements
 
 Qwen2.5-0.5B, small samples, counting only tokens the model was unsure of:
