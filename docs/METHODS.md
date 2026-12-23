@@ -36,3 +36,20 @@
 ---
 
 **English summary.** With equal computing time, "answer, verify, train on what is correct" beat evolution strategies by a wide margin on a 0.5B model. With two computers, pooling the answers and adding up separately trained changes were indistinguishable; we keep pooling, because answers are small and can be checked. One computer training continuously still beat two that add up their changes for the same total compute. Averaging two models dilutes progress; adding them helped no more than doubling one of them. Packing changes into 4 bits per number cost nothing measurable. No method improved subjects that were never practised: the narrow range of tasks is the current bottleneck. Small model, minutes of training, one to three repeats.
+
+## 增加题目种类有用吗？（2026-12-23，结果是没有）
+
+我们把练习题从 4 类加到 8 类，希望进步能迁移到没练过的题。0.5B 模型，新旧题库各训练 3 次，同一套考卷：
+
+| 考试 | 题数 | 训练前 | 旧题库 | 新题库 | 新旧之差的 p |
+|---|---|---|---|---|---|
+| 旧的 4 类练习题 | 280 | 41.4 | 69.4 | 61.2 | <0.001 |
+| 新的 4 类练习题 | 160 | 48.1 | 52.1 | 59.0 | 0.044 |
+| 没练过的旧科目 | 210 | 33.3 | 31.4 | 35.7 | 0.096 |
+| 没练过的表格题 | 70 | 38.6 | 41.0 | 33.3 | 0.080 |
+| HumanEval | 164 | 53.0 | 59.3 | 56.7 | 0.12 |
+| MBPP | 427 | 46.1 | 48.1 | 47.9 | 0.91 |
+
+练什么就提高什么，新题库没有带来更广的进步，所以没有采用。
+
+6 次训练合起来与原始模型比：HumanEval +5.0 分（95% 区间 +0.3 到 +9.8，p=0.047），MBPP +1.8（−1.0 到 +4.8，p=0.23），没练过的旧科目 +0.2，表格题 −1.4。我们同时看了 4 项，只有一项勉强过线，**不能据此说模型变聪明了**。下一步用 1.5B 模型和事先写定的标准再测。

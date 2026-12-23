@@ -1,6 +1,6 @@
 # 用很多台电脑合力运行一个大模型
 
-> 状态：**设计，正在用两台电脑验证第 1 阶段。** 下面标"已有"的部分已经在运行，其余还没有实现。
+> 状态：**第 1 阶段已用两台电脑测过：能跑通，但比一台电脑跑完整模型慢得多。** 下面标"已有"的部分已经在运行，其余还只是设计。
 
 个人电脑装不下最强的模型。我们不要求每台都装下，而是让网络合力装下它。
 
@@ -50,13 +50,39 @@ DNA 装不下知识。规则能说明怎样训练出模型，但学到的东西�
 
 | 阶段 | 内容 | 怎样算成功 |
 |---|---|---|
-| 1 | 两台电脑各放一半模型 | 答案与单台基本一致，测出速度 |
+| 1（已测） | 两台电脑各放一半模型 | 答案与单台基本一致，测出速度 |
 | 2 | 批量做题，小模型先猜 | 快到能用来批量做题 |
 | 3 | 自动认领、替补、自愈 | 随机关掉节点，任务仍能完成，备份自动补齐 |
 | 4 | 接入做题和核对流程 | 能找出故意传错数据的节点 |
 | 5 | 任何一台都装不下的模型 | 多台合力稳定做题 |
 
 **最大的风险是网络，不是显卡。** 如果第 1 阶段在直连下仍然太慢，就先改走另一条路：把 70 亿参数左右的模型压缩到 4 位，让每台都跑完整的模型。
+
+## 第 1 阶段的实测结果（2026-12-23）
+
+一台 M5 和一台 M3 Max，在两个不同的网络里，来回延迟约 115 毫秒，各放一半模型。题目是我们自己的编程题，每题最多写 128 个 token。单位是每秒 token 数，包含读题时间。
+
+| 模型 | 同时做的题 | M5 单独 | M3 单独 | 两台合力（直连） | 两台合力（公共中继） |
+|---|---|---|---|---|---|
+| 0.5B | 1 | 139 | 121 | 6.7 | 4.6 |
+| 0.5B | 4 | 277 | 267 | 未测 | 7.2 |
+| 0.5B | 16 | 803 | 636 | 60 | 未测 |
+| 0.5B | 64 | 1194 | 943 | 147 | 未测 |
+| 0.5B | 128（两批） | 1322 | 989 | 245 | 未测 |
+| 1.5B | 1 | 48 | 40 | 6.2 | 3.2 |
+| 1.5B | 4 | 157 | 134 | 未测 | 3.6 |
+| 1.5B | 16 | 240 | 144 | 38 | 未测 |
+| 1.5B | 64 | 496 | 329 | 91 | 未测 |
+| 1.5B | 128（两批） | 590 | 358 | 143 | 未测 |
+
+- **内存确实省了**：1.5B 每台只需放 1.78 GB，完整模型是 3.09 GB。（词表两台各存一份，所以不是正好一半。）
+- **答案**：在同一台电脑上拆成两个程序，10 题全部相同。跨两台不同的 Mac，128 题里 1.5B 有 109 题、0.5B 有 116 题与 M5 单独运行完全相同；其余在中途出现不同，应是两种芯片的舍入差异，但没有单独验证原因。
+- **瓶颈是网络**：最大的一组里，两台的计算时间只占总时间的约 12% 和 27%。1.5B 做 128 题共 60 秒，其中 33 秒花在读题上，要上传约 138 MB。
+- **每个数字只测了一次**，网络情况会变，只适合看数量级。
+
+**结论：一台电脑装得下的模型，不要拆。** 拆开后最好的情况仍比一台 M5 慢约 4 倍。拆分只在谁都装不下时才有意义，而且公共中继不可用。所以先做 4 位压缩，让每台跑完整的模型；拆分留给更大的模型。
+
+重复测量：`scripts/split_model.py`。它是实验程序，会信任任何连上来的人，不要在公开网络上长期运行。
 
 ## 已知的难点
 
@@ -66,4 +92,4 @@ DNA 装不下知识。规则能说明怎样训练出模型，但学到的东西�
 
 ---
 
-**English summary.** Most computers cannot hold the strongest model, so the network should hold it together. Every computer keeps the full "DNA" (rules, code and a map of the model, a few MB), a small model that works alone, and a few layers of the large one. Nodes adopt the rarest segment, as in BitTorrent, and replace lost copies. Work passes from segment to segment; batching and speculative decoding hide the latency; a second group of nodes checks a finished answer in one pass. This is a design. Stage 1, two computers with half a model each, is being tested now.
+**English summary.** Most computers cannot hold the strongest model, so the network should hold it together. Every computer keeps the full "DNA" (rules, code and a map of the model, a few MB), a small model that works alone, and a few layers of the large one. Nodes adopt the rarest segment, as in BitTorrent, and replace lost copies. Work passes from segment to segment; batching and speculative decoding hide the latency; a second group of nodes checks a finished answer in one pass. Stage 1 was measured with two Macs on different networks (about 115 ms round trip). It works, but a 1.5B model wrote 143 tokens/s across both, against 590 on the faster Mac alone, because the network is the bottleneck. So a model that fits on one computer should not be split. The rest is still a design.
