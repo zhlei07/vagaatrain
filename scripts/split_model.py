@@ -5,7 +5,8 @@
   split_model.py whole                     the same questions with the whole model here, for comparison
 
 MODE is local, direct or private (see vagaatrain/net.py). MODEL=0.5B or 1.5B. Each side
-reads only its own layers from disk. An experiment: the server trusts whoever connects.
+reads only its own layers from disk. An experiment: it limits what a caller
+can use, but anyone who knows the address may use it.
 """
 
 import asyncio
@@ -23,12 +24,13 @@ from transformers import AutoConfig, AutoModel, AutoTokenizer, DynamicCache
 
 from vagaatrain import tasks
 from vagaatrain.engine import choose, pick_device
-from vagaatrain.net import Net, _wait
+from vagaatrain.net import Net
 
 MODELS = {"0.5B": ("Qwen/Qwen2.5-Coder-0.5B-Instruct", "ea3f2471cf1b1f0db85067f1ef93848e38e88c25"),
           "1.5B": ("Qwen/Qwen2.5-Coder-1.5B-Instruct", "2e1fd397ee46e1388853d2af2c993145b0f1098a")}
 NAME, REVISION = MODELS[os.environ.get("MODEL", "0.5B")]
 MAX_NEW, TEMPERATURE = 128, 0.8
+MAX_HEAD, MAX_ROWS, MAX_WIDTH, PATIENCE = 16 << 10, 64, 2048, 120  # what one stream may ask for
 
 
 class Part:
@@ -100,10 +102,39 @@ async def send(stream, head: dict, data: bytes = b""):
     await stream.send().write_all(struct.pack("<II", len(head), len(data)) + head + data)
 
 
-async def receive(stream):
+async def receive(stream, limit: int = 0):
+    """`limit` is the most data we accept. Sizes are checked before anything is read."""
     a, b = struct.unpack("<II", bytes(await stream.recv().read_exact(8)))
+    if a > MAX_HEAD or b > limit:
+        raise ValueError("message too large")
     head = json.loads(bytes(await stream.recv().read_exact(a)))
     return head, bytes(await stream.recv().read_exact(b)) if b else b""
+
+
+def whole(values, low: int, high: int) -> bool:
+    return isinstance(values, list) and all(type(v) is int and low <= v <= high for v in values)
+
+
+def check(head, size: int, hidden: int, rows: int | None, step: int) -> list[int]:
+    """The shape of the tensor in a message from a stranger. ValueError unless everything fits together.
+
+    rows is the number of answers still being written, or None before the first message.
+    """
+    if not isinstance(head, dict):
+        raise ValueError("bad message")
+    if rows is None:
+        widths, width, seeds = head.get("widths"), head.get("width"), head.get("seeds")
+        if not (whole([width], 1, MAX_WIDTH) and whole(widths, 1, width) and 0 < len(widths) <= MAX_ROWS and whole(seeds, 0, 2**62) and len(seeds) == len(widths)):
+            raise ValueError("bad first message")
+        shape = [len(widths), width, hidden]
+    else:
+        keep = head.get("keep")
+        if "widths" in head or step >= MAX_NEW - 1 or keep is not None and not (whole(keep, 0, rows - 1) and 0 < len(set(keep)) == len(keep)):
+            raise ValueError("bad message")
+        shape = [rows if keep is None else len(keep), 1, hidden]
+    if head.get("shape") != shape or size != 2 * shape[0] * shape[1] * shape[2]:
+        raise ValueError("bad shape")
+    return shape
 
 
 def pack(x) -> bytes:
@@ -115,34 +146,28 @@ def unpack(data, shape, device):
 
 
 class Server(Net):
-    async def _serve(self, incoming):
-        link = await self._handshake(incoming)
-        print("connected", flush=True)
-        try:
-            while True:
-                asyncio.ensure_future(self._work(await link.accept_bi()))
-        except Exception as e:
-            print("connection ended", type(e).__name__, flush=True)
+    """Only the reply is different: limits on callers, connections and streams stay those of Net."""
 
-    async def _work(self, stream):
+    async def _reply(self, stream, caller, turn):
         try:
-            batch = None
+            batch, hidden = None, part.model.config.hidden_size
             while True:
-                head, data = await receive(stream)
-                if "ping" in head:
-                    await send(stream, {})
+                async with asyncio.timeout(PATIENCE):
+                    head, data = await receive(stream, 2 * MAX_ROWS * MAX_WIDTH * hidden if batch is None else 2 * MAX_ROWS * hidden)
+                if head == {"ping": 1} and not data:
+                    await asyncio.wait_for(send(stream, {}), PATIENCE)
                     continue
-                if "widths" in head:
+                shape = check(head, len(data), hidden, batch and len(batch.mask), batch.step if batch else 0)
+                if batch is None:
                     batch = Batch(part.device, head["widths"], head["width"], head["seeds"])
                 else:
                     batch.next(head.get("keep"))
                 t = time.perf_counter()
-                hidden = part.run(unpack(data, head["shape"], part.device), batch.mask, batch.pos, batch.cache)
-                out = part.token(hidden, batch.seeds, batch.step).tolist()
-                await send(stream, {"tokens": out, "busy": time.perf_counter() - t})
-        except Exception as e:
-            if "read_exact" not in str(e) and not isinstance(e, asyncio.CancelledError):
-                print("stream ended:", type(e).__name__, str(e)[:200], flush=True)
+                out = part.token(part.run(unpack(data, shape, part.device), batch.mask, batch.pos, batch.cache), batch.seeds, batch.step).tolist()
+                await asyncio.wait_for(send(stream, {"tokens": out, "busy": time.perf_counter() - t}), PATIENCE)
+        except Exception as e:  # the other side is finished, or misbehaved: only its own stream ends
+            if isinstance(e, ValueError):
+                print("refused:", str(e)[:100], flush=True)
 
 
 async def answer(part, ids, seeds, stream, eos, stats):
