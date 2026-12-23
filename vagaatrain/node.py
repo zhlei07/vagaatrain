@@ -240,7 +240,7 @@ class Node:
             self.learn(author)
         first = [author] if author in self.peers else []
         sources = first + [p for p in self.some_peers(12) if p != author]
-        fetch(self.store, manifest, sources, lambda peer, digest: self.net.ask(peer, "chunk", digest, min(60, max(5, budget))), max(5, budget))
+        fetch(self.store, manifest, sources, lambda peer, digest, left: self.net.ask(peer, "chunk", digest, left), max(5, budget))
         return self.store.assemble(manifest)
 
     # ---- models -------------------------------------------------------------------

@@ -114,10 +114,15 @@ def record_name(raw) -> str:
     return hashlib.sha256(json.loads(raw)["text"].encode()).hexdigest()
 
 
+def fits(raw) -> bool:
+    """Is it small enough as it is sent, inside a list? Odd characters take up to six times their size there."""
+    return isinstance(raw, str) and len(raw) <= MAX_RECORD and len(json.dumps(raw)) <= MAX_RECORD
+
+
 def read_record(raw: str, network, number: int, beacon: str) -> dict | None:
     """Check a record from a stranger, cheapest checks first. None if anything is wrong."""
     try:
-        if len(raw) > MAX_RECORD:
+        if not fits(raw):
             return None
         outer = json.loads(raw)
         text, nonce, sig = outer["text"], outer["nonce"], outer["sig"]
@@ -163,7 +168,7 @@ class RecordBook:
         # The same work is good for many statements about one place, so whatever we do not need
         # must cost next to nothing: first ask if there is a place for it, then if it is genuine.
         try:
-            r = json.loads(json.loads(raw)["text"]) if len(raw) <= MAX_RECORD else {}
+            r = json.loads(json.loads(raw)["text"]) if fits(raw) else {}
             refusal = self._refusal(fingerprint(r["key"]), r["kind"], r["index"], number, now)
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             return "bad"

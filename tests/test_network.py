@@ -88,6 +88,10 @@ def test_records(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, "worked", lambda *_: pytest.fail("a second statement must be cheap to refuse"))
     assert book.add(json.dumps({"text": json.loads(raw)["text"].replace('"x": 1', '"x": 3'), "nonce": 0, "sig": ""}), now) == "known"
     monkeypatch.undo()
+    wide = make_record(me, n, 0, "r", "unit", 5, {"x": 1})  # small here, but six times larger inside a reply
+    for odd in ("\x01", "\u4e2d"):
+        big = json.dumps({**json.loads(wide), "sig": odd * 9000}, ensure_ascii=False)
+        assert not identity.fits(big) and book.add(big, now) == "bad"
     late = make_record(me, n, 0, "r", "candidate", 0, {})
     assert book.add(late, n.exam_begins(0)) == "late" and book.add(late, n.exam_begins(0) - 1) == "new"
     book.open(1, "s")
@@ -103,7 +107,7 @@ def test_download_survives_corrupt_and_dead_peers(tmp_path):
     for bad in (None, {}, {**manifest, "chunks": []}, {**manifest, "sha256": "../x"}, {**manifest, "size": True}):
         assert not is_manifest(bad, 1 << 40)
 
-    def ask(source, digest):
+    def ask(source, digest, _):
         if source == "dead":
             raise OSError
         return {"good": good.get(digest), "evil": b"poison", "empty": None}[source]
@@ -121,13 +125,27 @@ def test_download_over_a_slow_relay(tmp_path):
     good, calls = BlobStore(tmp_path / "good"), []
     manifest = good.add(b"".join(bytes([i]) * CHUNK for i in range(6)))
 
-    def ask(_, digest):
+    def ask(_, digest, __):
         calls.append(digest)
-        if len(calls) in (1, 4):
+        if len(calls) in (5, 7):
             raise OSError("timeout")
         return good.get(digest)
 
     assert fetch(BlobStore(tmp_path / "mine"), manifest, ["author"], ask)["chunks"] == 6 and len(calls) == 8
+
+
+def test_a_staller_cannot_hold_a_download(tmp_path):
+    manifest, asked = BlobStore(tmp_path / "x").add(b"".join(bytes([i]) * CHUNK for i in range(8))), []
+
+    def stall(_, __, left):
+        asked.append(left)
+        time.sleep(min(left, 0.3))
+        raise OSError("timeout")
+
+    began = time.time()
+    with pytest.raises(OSError):
+        fetch(BlobStore(tmp_path / "mine"), manifest, ["staller"], stall, 0.2)
+    assert time.time() - began < 1 and len(asked) <= 4 and max(asked) <= 0.2
 
 
 def test_encrypted_requests(tmp_path):

@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CHUNK = 256 << 10  # small enough to finish in time over a public relay, which may give us only 60 KB/s
-TRIES = 3  # failed requests before we give up on a source
+TRIES = 3  # failed requests before we give up on a source that has already sent something
+PATIENCE = 40  # seconds for one chunk
 BUDGET = 300  # seconds for one file
 HEX = re.compile(r"[0-9a-f]{64}")
 
@@ -68,12 +69,13 @@ class BlobStore:
 def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = BUDGET) -> dict:
     """Download missing chunks and return the file's statistics.
 
-    ask(source, digest) returns bytes, None if the source does not have the chunk, or
-    raises OSError. Every chunk is checked by its hash, so a bad source can waste one
-    request but cannot alter the file. It is dropped after its first bad chunk, or when it
-    fails repeatedly: one timeout is normal on a slow connection.
+    ask(source, digest, seconds) returns bytes, None if the source does not have the chunk,
+    or raises OSError. Every chunk is checked by its hash, so a bad source can waste one
+    request but cannot alter the file. It is dropped after its first bad chunk. One
+    timeout is normal on a slow connection, but only sources that have proven useful get
+    another try, and the whole download ends when the budget is used up.
     """
-    stats, dropped, failed, end = {"chunks": 0, "bad": 0}, set(), Counter(), time.monotonic() + budget
+    stats, dropped, useful, failed, end = {"chunks": 0, "bad": 0}, set(), set(), Counter(), time.monotonic() + budget
 
     def one(digest: str):
         if store.get(digest) is not None:
@@ -81,13 +83,13 @@ def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = 
         for source in random.sample(sources, len(sources)) * TRIES:
             if source in dropped:
                 continue
-            if time.monotonic() > end:
+            if (left := end - time.monotonic()) <= 0:
                 break
             try:
-                data = ask(source, digest)
+                data = ask(source, digest, min(PATIENCE, left))
             except OSError:
                 failed[source] += 1
-                if failed[source] >= TRIES:
+                if source not in useful or failed[source] >= TRIES:
                     dropped.add(source)
                 continue
             if data is None:
@@ -97,6 +99,7 @@ def fetch(store: BlobStore, manifest: dict, sources: list, ask, budget: float = 
                 dropped.add(source)
                 continue
             store.put(data)
+            useful.add(source)
             stats["chunks"] += 1
             return
         raise OSError(f"no source has chunk {digest[:12]}")
