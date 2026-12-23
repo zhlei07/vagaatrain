@@ -26,7 +26,7 @@ The exams are mostly coding: writing functions, repairing bugs and tracing progr
 
 ## Models too large for one computer
 
-The long-term goal is for the network to hold them together. Every computer keeps the full "DNA" (rules, code and a map of the model), a small model that works alone, and a few layers of the large one. Lost copies are replaced automatically. This is a design; a first test with two computers is under way. See [docs/SWARM-MODEL.md](docs/SWARM-MODEL.md).
+The long-term goal is for the network to hold them together. Every computer keeps the full "DNA" (rules, code and a map of the model), a small model that works alone, and a few layers of the large one. Lost copies are replaced automatically. Two computers with half a model each [work](docs/SWARM-MODEL.md), but at least about 4 times slower than one computer with all of it, so this only makes sense for models that fit nowhere. The rest is a design. See [docs/SWARM-MODEL.md](docs/SWARM-MODEL.md).
 
 ## Early measurements
 
